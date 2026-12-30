@@ -3,7 +3,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from './ui/table';
 import { Badge } from './ui/badge';
 import { Award, TrendingUp, TrendingDown } from 'lucide-react';
-import { api } from '../../utils/api';
+import { useFlightSession } from './FlightSession';
 
 interface MyPointsProps {
   accessToken: string;
@@ -23,6 +23,7 @@ interface Point {
 }
 
 export function MyPoints({ accessToken, cadetName }: MyPointsProps) {
+  const { api } = useFlightSession();
   const [points, setPoints] = useState<Point[]>([]);
   const [total, setTotal] = useState<number>(0);
   const [loading, setLoading] = useState<boolean>(true);
@@ -34,7 +35,7 @@ export function MyPoints({ accessToken, cadetName }: MyPointsProps) {
   const fetchMyPoints = async () => {
     try {
       setLoading(true);
-      const data = await api.getMyPoints(cadetName);
+      const data = await api.getMyPoints();
       setPoints(data.points || []);
       setTotal(data.total || 0);
     } catch (error) {

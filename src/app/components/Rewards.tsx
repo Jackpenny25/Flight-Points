@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useState, useCallback } from 'react';
-import { api } from '../../utils/api';
-import { getToken, getUser } from '../../utils/auth';
+import { useFlightSession } from './FlightSession';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/card';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
@@ -48,6 +47,7 @@ type Cadet = {
 };
 
 export function Rewards({ userRole }: RewardsProps) {
+  const { api, getUser, getToken } = useFlightSession();
   const canManageRewards = userRole === 'snco';
   const canSuggest = true;
   const [rewards, setRewards] = useState<Reward[]>([]);
@@ -95,7 +95,7 @@ export function Rewards({ userRole }: RewardsProps) {
 
   useEffect(() => {
     fetchRewards();
-    fetchCadets();
+    if (canManageRewards) fetchCadets();
     fetchSuggestions();
     if (canManageRewards) fetchPotentialRewards();
   }, []);

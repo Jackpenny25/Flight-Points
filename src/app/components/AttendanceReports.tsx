@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { api } from '../../utils/api';
+import { useFlightSession } from './FlightSession';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from './ui/table';
 import { Badge } from './ui/badge';
@@ -16,11 +16,8 @@ interface AttendanceSummary {
   attendanceRate: number;
 }
 
-interface AttendanceReportsProps {
-  accessToken: string;
-}
-
-export function AttendanceReports({ accessToken }: AttendanceReportsProps) {
+export function AttendanceReports() {
+  const { api } = useFlightSession();
   const [summary, setSummary] = useState<AttendanceSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [stats, setStats] = useState({

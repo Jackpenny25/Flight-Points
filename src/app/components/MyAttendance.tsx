@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { api } from '../../utils/api';
+import { useFlightSession } from './FlightSession';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/card';
 import { Badge } from './ui/badge';
 import { CalendarDays, CheckCircle2, XCircle } from 'lucide-react';
@@ -9,6 +9,7 @@ interface MyAttendanceProps {
 }
 
 export function MyAttendance({ cadetName }: MyAttendanceProps) {
+  const { api } = useFlightSession();
   const [records, setRecords] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
 
@@ -19,7 +20,7 @@ export function MyAttendance({ cadetName }: MyAttendanceProps) {
   const fetchAttendance = async () => {
     try {
       setLoading(true);
-      const data = await api.getAttendance();
+      const data = await api.getMyAttendance();
       const list = Array.isArray(data) ? data : (data.attendance || []);
       setRecords(list.sort((a: any, b: any) => new Date(b.date).getTime() - new Date(a.date).getTime()));
     } catch (e) {

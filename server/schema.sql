@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS points (
   date TIMESTAMP,
   flight VARCHAR,
   reason TEXT,
-  points INTEGER,
+  points NUMERIC,
   type VARCHAR,
   given_by VARCHAR,
   created_at TIMESTAMP DEFAULT NOW(),
@@ -64,10 +64,12 @@ CREATE INDEX IF NOT EXISTS idx_cadets_name ON cadets (name);
 CREATE INDEX IF NOT EXISTS idx_cadets_flight ON cadets (flight);
 
 CREATE INDEX IF NOT EXISTS idx_points_cadet_name ON points (cadet_name);
+CREATE INDEX IF NOT EXISTS idx_points_cadet_lower ON points (LOWER(cadet_name));
 CREATE INDEX IF NOT EXISTS idx_points_date ON points (date);
 CREATE INDEX IF NOT EXISTS idx_points_flight ON points (flight);
 
 CREATE INDEX IF NOT EXISTS idx_attendance_cadet_name ON attendance (cadet_name);
+CREATE INDEX IF NOT EXISTS idx_attendance_cadet_lower ON attendance (LOWER(cadet_name));
 CREATE INDEX IF NOT EXISTS idx_attendance_date ON attendance (date);
 CREATE INDEX IF NOT EXISTS idx_attendance_flight ON attendance (flight);
 CREATE INDEX IF NOT EXISTS idx_attendance_bulk_id ON attendance (bulk_id);

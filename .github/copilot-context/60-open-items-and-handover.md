@@ -32,9 +32,10 @@
 - Suggested view: revision_history_readable
 - Include: changed_at, record_type, record_id, action, changed_by, changed_by_role, changed_fields, change_summary
 
-4. Tighten file-access model for uploads (optional)
-- Uploaded ticket evidence is still publicly served from `/uploads`.
-- Consider moving retrieval behind an authenticated route if the evidence should not be world-readable.
+4. Verify private ticket evidence after deployment
+- Check an existing attachment and a new upload with both an owner and a reviewer.
+- Ticket attachments remain on disk. Download access now goes through the authenticated ticket route.
+- Verify the reverse proxy does not provide a separate route or cached response to legacy upload URLs.
 
 5. Improve admin safeguard ergonomics (optional)
 - If needed later, allow the safeguard token to stay valid briefly across multiple account-management edits rather than prompting for every guarded action.

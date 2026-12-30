@@ -1,7 +1,8 @@
 import React from 'react'
-import { ArrowUpRight, Award, Calendar, Users, FileText, Shield, Gift, Presentation } from 'lucide-react'
+import { House, ArrowUpRight, Award, Calendar, Users, FileText, Shield, Gift, Presentation } from 'lucide-react'
 
 const items = [
+  { key: 'home', label: 'Home', icon: House },
   { key: 'leaderboards', label: 'Leaderboards', icon: ArrowUpRight },
   { key: 'rewards', label: 'Rewards', icon: Gift },
   { key: 'points', label: 'Points', icon: Award },
@@ -71,6 +72,7 @@ export default function TopNav({ active, onSelect, showAdmin, canViewLeaderboard
 
   // Filter items based on permissions and add badge counts
   const visibleItems = items.filter((item) => {
+    if (item.key === 'home') return true
     if (item.key === 'leaderboards') return canViewLeaderboards
     if (item.key === 'rewards') return canViewRewards
     // Points visible if canGivePoints; Attendance only if canMarkAttendance

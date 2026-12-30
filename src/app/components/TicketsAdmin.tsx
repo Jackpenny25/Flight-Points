@@ -52,11 +52,12 @@ export function TicketsAdmin({ accessToken, onTicketAction }: Props) {
       } else {
         body.reason = st.reason || 'Rejected';
       }
-      await api.updateTicket(id, body);
+      const result = await api.updateTicket(id, body);
+      if (!result?.ticket) throw new Error(result?.error || 'Could not review ticket');
       await fetchTickets();
       onTicketAction?.();
     } catch (e) {
-      console.error('Action error', e);
+      toast.error(e instanceof Error ? e.message : 'Could not review ticket');
     }
   };
 
@@ -68,13 +69,12 @@ export function TicketsAdmin({ accessToken, onTicketAction }: Props) {
   const addComment = async () => {
     if (!commentText.trim() || !selectedTicket) return;
     try {
-      await api.updateTicket(selectedTicket.id, { action: 'comment', comment: commentText });
+      const result = await api.updateTicket(selectedTicket.id, { action: 'comment', comment: commentText });
+      if (!result?.ticket) throw new Error(result?.error || 'Could not add comment');
+      setSelectedTicket(result.ticket);
       toast.success('Comment added');
       setCommentText('');
       await fetchTickets();
-      // Update selected ticket with new data
-      const updated = tickets.find(t => t.id === selectedTicket.id);
-      if (updated) setSelectedTicket(updated);
     } catch (e) {
       console.error('Comment error', e);
       toast.error('Failed to add comment');
@@ -120,7 +120,11 @@ export function TicketsAdmin({ accessToken, onTicketAction }: Props) {
                       <TableCell>{t.category}</TableCell>
                       <TableCell className="max-w-[360px] truncate" title={t.description}>{t.description}</TableCell>
                       <TableCell>
-                        {t.evidenceUrl ? (
+                        {t.hasAttachment ? (
+                          <Button variant="link" size="sm" onClick={() => api.downloadTicketEvidence(t.id).catch(() => toast.error('Could not download evidence'))}>
+                            Download evidence
+                          </Button>
+                        ) : t.evidenceUrl ? (
                           <a href={t.evidenceUrl} target="_blank" rel="noreferrer" className="text-primary underline">View</a>
                         ) : (
                           <span className="text-muted-foreground">-</span>

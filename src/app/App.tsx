@@ -1,9 +1,8 @@
-import { useState, useEffect } from 'react';
+import { lazy, Suspense, useState, useEffect } from 'react';
 import { Login } from './components/Login';
-import Dashboard from './components/Dashboard';
-import { Toaster } from './components/ui/sonner';
 import { getToken, isAuthenticated, logout, getUser } from '../utils/auth';
 
+const Dashboard = lazy(() => import('./components/Dashboard'));
 const AUTH_EXPIRED_EVENT = 'flightpoints:auth-expired';
 
 export default function App() {
@@ -17,7 +16,7 @@ export default function App() {
     // Clean up legacy localStorage keys on app load
     Object.keys(localStorage).forEach(key => {
       const legacyPrefixes = ['sb-', 'supa-'];
-      if (key === 'localStore_73a3871f_v1' || legacyPrefixes.some(prefix => key.toLowerCase().includes(prefix))) {
+      if (['cadets', 'attendance', 'points', 'localStore_73a3871f_v1'].includes(key) || legacyPrefixes.some(prefix => key.toLowerCase().includes(prefix))) {
         localStorage.removeItem(key);
       }
     });
@@ -78,11 +77,12 @@ export default function App() {
   return (
     <>
       {authed ? (
-        <Dashboard user={currentUser} accessToken={accessToken} onLogout={handleLogout} />
+        <Suspense fallback={<p role="status" className="py-12 text-center">Loading dashboard…</p>}>
+          <Dashboard user={currentUser} accessToken={accessToken} onLogout={handleLogout} />
+        </Suspense>
       ) : (
         <Login onLogin={handleLogin} sessionMessage={loginMessage} />
       )}
-      <Toaster />
     </>
   );
 }

@@ -1,0 +1,58 @@
+/* The dark header is intentionally scoped to the signed in toolbar. */
+.flight-header {
+  font-family: Inter, 'Segoe UI', system-ui, sans-serif;
+  background: #112e47;
+  color: white;
+  border-bottom: 3px solid #45b9b3;
+}
+.flight-header img { border-radius: 12px; }
+.flight-header [data-slot="button"] { border-radius: 9px; font-weight: 600; }
+.flight-header button.border {
+  background: #ffffff0d;
+  border-color: #ffffff40;
+  color: white;
+}
+.flight-header button:hover { background: #ffffff24; color: white; }
+
+.flight-tiles, .flight-links {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+  gap: 1rem;
+}
+.flight-links button {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  padding: 1rem 1.5rem;
+  text-align: left;
+  font-weight: 500;
+  background: white;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  box-shadow: 0 1px 3px #0001;
+}
+.flight-links button:hover { border-color: var(--primary); }
+.flight-links svg { width: 20px; color: var(--primary); flex-shrink: 0; }
+.flight-links svg:last-child { margin-left: auto; }
+.flight-links small { display: block; color: var(--muted-foreground); font-weight: 400; }
+
+.demo-strip {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  background: #ffe6ad;
+  color: #563902;
+  font-size: .85rem;
+}
+.demo-strip select, .demo-strip button {
+  border-radius: 8px;
+  background: #fff9ed;
+  border: 1px solid #c79b43;
+  font-weight: 600;
+  padding: 7px 11px;
+  cursor: pointer;
+}
+.demo-strip button { background: #112e47; color: white; border-color: #112e47; }
+@media (max-width: 639px) {
+  .demo-strip select, .demo-strip button { padding: 7px; }
+}

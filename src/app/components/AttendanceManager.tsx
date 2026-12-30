@@ -1,6 +1,5 @@
 import { useState, useEffect } from 'react';
-import { api } from '../../utils/api';
-import { getToken, getUser } from '../../utils/auth';
+import { useFlightSession } from './FlightSession';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { Label } from './ui/label';
@@ -30,7 +29,7 @@ interface AttendanceManagerProps {
 }
 
 export function AttendanceManager({ userRole, canDeleteBulk = false, canViewRecentSessions = false, canEditSavedAttendance = false }: AttendanceManagerProps) {
-  const [attendance, setAttendance] = useState<AttendanceRecord[]>([]);
+  const { api, getUser, getToken } = useFlightSession();
   const [cadets, setCadets] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [bulkEvents, setBulkEvents] = useState<Array<any>>([]);
@@ -46,16 +45,15 @@ export function AttendanceManager({ userRole, canDeleteBulk = false, canViewRece
   const [bulkSubmitting, setBulkSubmitting] = useState(false);
   const [flightFilter, setFlightFilter] = useState<string>('all');
   const [bulkErrors, setBulkErrors] = useState<Array<{ cadetName: string; reason?: string }>>([]);
-  const [bulkFailedEntries, setBulkFailedEntries] = useState<Array<any>>([]);
+  const [failedBatch, setFailedBatch] = useState<Parameters<typeof api.createBulkAttendance>[0] | null>(null);
   const [collapsedFlights, setCollapsedFlights] = useState<Set<string>>(new Set());
 
   // Form state
   const [selectedDate, setSelectedDate] = useState(new Date().toISOString().split('T')[0]);
 
   useEffect(() => {
-    fetchAttendance();
     fetchCadets();
-    fetchBulkAttendance();
+    if (canViewRecentSessions) fetchBulkAttendance();
   }, []);
 
   const toggleSelectAll = () => {
@@ -71,20 +69,11 @@ export function AttendanceManager({ userRole, canDeleteBulk = false, canViewRece
     setSelectAll(true);
   };
 
-  const handleSelectCadet = (id: string) => {
-    const next = new Set(selectedIds);
-    if (next.has(id)) next.delete(id);
-    else next.add(id);
-    setSelectedIds(next);
-    const visibleCount = cadets.filter(c => c.flight && c.flight.toLowerCase() !== 'hq' && (flightFilter === 'all' || c.flight === flightFilter)).length;
-    setSelectAll(next.size === visibleCount && visibleCount > 0);
-  };
-
   const applyStatusToSelected = (status: 'present' | 'absent') => {
     setAttendanceStatuses(prev => {
       const next = { ...prev };
       cadets.forEach(c => {
-        if (selectedIds.size === 0 || selectedIds.has(c.id)) {
+        if (c.flight && c.flight.toLowerCase() !== 'hq' && (flightFilter === 'all' || c.flight === flightFilter) && selectedIds.has(c.id)) {
           next[c.id] = status;
         }
       });
@@ -92,7 +81,30 @@ export function AttendanceManager({ userRole, canDeleteBulk = false, canViewRece
     });
   };
 
+  const submitBatch = async (batch: Parameters<typeof api.createBulkAttendance>[0]) => {
+    setBulkSubmitting(true);
+    try {
+      const result = await api.createBulkAttendance(batch);
+      if (!result?.id || result.totalRecords !== batch.entries.length) {
+        throw new Error(result?.error || 'The server did not confirm the register.');
+      }
+      setFailedBatch(null);
+      setBulkErrors([]);
+      const points = typeof result.pointsAwarded === 'number' ? ` ${result.pointsAwarded} cadets awarded attendance points.` : '';
+      toast.success(`Saved ${result.totalRecords} records. ${result.totalPresent} present.${points}`);
+      if (canViewRecentSessions) fetchBulkAttendance();
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : 'Could not save attendance';
+      setFailedBatch(batch);
+      setBulkErrors(batch.entries.map(entry => ({ cadetName: entry.cadetName, reason })));
+      toast.error(reason);
+    } finally {
+      setBulkSubmitting(false);
+    }
+  };
+
   const saveAttendanceBulk = async () => {
+    if (!selectedDate) return toast.error('Select an attendance date first.');
     const targets = cadets.filter(c => c.flight && c.flight.toLowerCase() !== 'hq' && (flightFilter === 'all' || c.flight === flightFilter));
     if (targets.length === 0) {
       toast.error('No cadets available for this flight filter');
@@ -113,55 +125,15 @@ export function AttendanceManager({ userRole, canDeleteBulk = false, canViewRece
         submittedBy: userName,
       }));
 
-      // Submit as a single bulk request
-      try {
-        const res = await api.createBulkAttendance({ entries, date: new Date(selectedDate).toISOString(), flightFilter });
-
-        if (res && res.error) {
-          setBulkErrors(entries.map(e => ({ cadetName: e.cadetName, reason: res.error || 'Failed' })));
-          setBulkFailedEntries(entries);
-          toast.error(`Failed: ${res.error}`);
-        } else {
-          const pointsMsg = res.pointsAwarded > 0
-            ? `, ${res.pointsAwarded} cadets awarded ${res.pointsAwarded} flight points`
-            : (res.totalPresent > 0 ? `, 0 flight points awarded` : '');
-          toast.success(`Saved ${res.totalRecords || entries.length} attendance records (${res.totalPresent || 0} present${pointsMsg})`);
-          if (res.pointErrors && res.pointErrors.length > 0) {
-            console.error('Point award errors:', res.pointErrors);
-            toast.error(`Points failed for ${res.pointErrors.length} cadet(s) — check browser console for details`);
-          }
-        }
-      } catch (err: any) {
-        setBulkErrors(entries.map(e => ({ cadetName: e.cadetName, reason: String(err) })));
-        setBulkFailedEntries(entries);
-        toast.error(`Failed to save attendance`);
-      }
-
+      const batch = { entries, date: entries[0].date, flightFilter, requestId: crypto.randomUUID() };
+      await submitBatch(batch);
       setSelectedIds(new Set());
       setSelectAll(false);
-      fetchAttendance();
-      fetchBulkAttendance();
     } catch (err) {
       console.error('Bulk save error:', err);
       toast.error('Failed to save attendance in bulk');
     } finally {
       setBulkSubmitting(false);
-    }
-  };
-
-  const fetchAttendance = async () => {
-    try {
-      const data = await api.getAttendance();
-      const attendanceData = Array.isArray(data) ? data : (data.attendance || data || []);
-      setAttendance(attendanceData);
-      try { localStorage.setItem('attendance', JSON.stringify(attendanceData)); } catch (e) { }
-    } catch (error) {
-      console.error('Error fetching attendance:', error);
-      const localData = JSON.parse(localStorage.getItem('attendance') || '[]');
-      setAttendance(localData);
-      toast.error('Failed to load attendance records from server, using local data');
-    } finally {
-      setLoading(false);
     }
   };
 
@@ -178,6 +150,7 @@ export function AttendanceManager({ userRole, canDeleteBulk = false, canViewRece
   const fetchCadets = async () => {
     try {
       const data = await api.getCadets();
+      if (data?.error) throw new Error(data.error);
       const cadetList = Array.isArray(data) ? data : (data.cadets || []);
       setCadets(cadetList);
       setAttendanceStatuses(prev => {
@@ -189,20 +162,21 @@ export function AttendanceManager({ userRole, canDeleteBulk = false, canViewRece
       });
     } catch (error) {
       console.error('Error fetching cadets:', error);
-      toast.error('Failed to load cadets from local storage');
+      toast.error('Failed to load cadets from the server');
+    } finally {
+      setLoading(false);
     }
   };
 
   const handleDeleteBulk = async (bulkId: string) => {
-    if (!confirm('Delete this bulk attendance session and its attendance records? This is irreversible.')) return;
+    if (!confirm('Delete this bulk attendance session and its attendance records? This removes attendance points where no other present record remains for that date. This is irreversible.')) return;
     try {
       const res = await api.deleteAttendanceBulk(bulkId);
       if (res && res.error) {
         toast.error(res.error || 'Failed to delete bulk attendance session');
       } else {
         toast.success('Bulk attendance session deleted');
-        fetchAttendance();
-        fetchBulkAttendance();
+        if (canViewRecentSessions) fetchBulkAttendance();
       }
     } catch (error) {
       console.error('Error deleting bulk attendance session:', error);
@@ -285,7 +259,6 @@ export function AttendanceManager({ userRole, canDeleteBulk = false, canViewRece
       }
 
       toast.success(`${record.cadetName} marked ${status}`);
-      fetchAttendance();
     } catch (error) {
       console.error('Error updating saved attendance:', error);
       toast.error('Failed to update attendance');
@@ -331,21 +304,21 @@ export function AttendanceManager({ userRole, canDeleteBulk = false, canViewRece
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
             <UserCheck className="size-5" />
-            Bulk Attendance
+            Flight register
           </CardTitle>
-          <CardDescription>Quickly mark attendance for many cadets — select, set status, then 'Save All'</CardDescription>
+          <CardDescription>Mark who is present, then save the register for the flights shown.</CardDescription>
         </CardHeader>
-        <CardContent>
+        <CardContent className="px-3 sm:px-6">
           <div className="space-y-3">
-            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
-              <div className="space-y-2 sm:col-span-1">
-                <Label>Date</Label>
-                <Input type="date" value={selectedDate} onChange={(e) => setSelectedDate(e.target.value)} />
+            <div className="grid grid-cols-1 min-[420px]:grid-cols-2 gap-3 items-end">
+              <div className="min-w-0 space-y-2">
+                <Label htmlFor="bulk-date">Date</Label>
+                <Input id="bulk-date" type="date" value={selectedDate} onChange={(e) => setSelectedDate(e.target.value)} />
               </div>
 
-              <div className="space-y-2 sm:col-span-1">
-                <Label>Flight</Label>
-                <Select value={flightFilter} onValueChange={(v: any) => setFlightFilter(v)}>
+              <div className="min-w-0 space-y-2">
+                <Label htmlFor="bulk-flight">Flight</Label>
+                <Select value={flightFilter} onValueChange={v => { setFlightFilter(v); setSelectedIds(new Set()); setSelectAll(false); }}>
                   <SelectTrigger id="bulk-flight">
                     <SelectValue />
                   </SelectTrigger>
@@ -356,22 +329,21 @@ export function AttendanceManager({ userRole, canDeleteBulk = false, canViewRece
                 </Select>
               </div>
 
-              <div className="flex flex-wrap items-center justify-end gap-2 sm:col-span-2">
-                <div className="w-full sm:w-auto mr-2 text-sm text-gray-600">Marked present: {presentCount} • Selected: {selectedCount}</div>
+              <div className="flex flex-wrap items-center justify-end gap-2 col-span-full">
+                <div className="mr-auto text-sm text-gray-600">{selectedCount} selected</div>
                 <div className="flex items-center gap-2">
                   <label className="inline-flex items-center text-sm cursor-pointer">
                     <Checkbox checked={selectAll} onCheckedChange={toggleSelectAll} />
                     <span className="ml-2">Select All</span>
                   </label>
                 </div>
-                <Button variant="outline" size="sm" onClick={() => applyStatusToSelected('present')}>Mark Selected Present</Button>
-                <Button variant="outline" size="sm" onClick={() => applyStatusToSelected('absent')}>Clear Selected</Button>
-                <Button onClick={saveAttendanceBulk} disabled={bulkSubmitting}>{bulkSubmitting ? 'Saving...' : 'Save All'}</Button>
+                <Button variant="outline" size="sm" disabled={!selectedCount || bulkSubmitting} onClick={() => applyStatusToSelected('present')}>Mark Selected Present</Button>
+                <Button variant="outline" size="sm" disabled={!selectedCount || bulkSubmitting} onClick={() => applyStatusToSelected('absent')}>Clear Selected</Button>
               </div>
             </div>
 
             <div className="mt-4 border-t pt-4">
-              {visibleCadets.length === 0 ? (
+              {loading ? <p role="status">Loading cadets…</p> : visibleCadets.length === 0 ? (
                 <div className="text-sm text-gray-500 py-4">No cadets for the selected flight.</div>
               ) : (
                 <div className="space-y-3">
@@ -399,7 +371,7 @@ export function AttendanceManager({ userRole, canDeleteBulk = false, canViewRece
                         {!isCollapsed && (
                           <div className="divide-y">
                             {group.map((c: any) => (
-                              <label key={c.id} className="flex items-center justify-between px-4 py-2.5 hover:bg-gray-50 cursor-pointer">
+                              <label key={c.id} className="flex min-h-12 items-center justify-between gap-2 px-3 py-2.5 hover:bg-gray-50 cursor-pointer">
                                 <div className="flex items-center gap-3">
                                   <Checkbox
                                     checked={attendanceStatuses[c.id] === 'present'}
@@ -412,7 +384,7 @@ export function AttendanceManager({ userRole, canDeleteBulk = false, canViewRece
                                       setSelectAll(ids.size === visibleCadets.length && visibleCadets.length > 0);
                                     }}
                                   />
-                                  <span className="font-medium text-sm">{c.name}</span>
+                                  <span className="break-words text-sm font-medium">{c.name}</span>
                                 </div>
                                 <span className={`text-xs font-medium ${attendanceStatuses[c.id] === 'present' ? 'text-green-600' : 'text-gray-400'}`}>
                                   {attendanceStatuses[c.id] === 'present' ? 'Present' : 'Absent'}
@@ -428,50 +400,28 @@ export function AttendanceManager({ userRole, canDeleteBulk = false, canViewRece
               )}
             </div>
 
+            <div className="sticky bottom-[max(0.5rem,env(safe-area-inset-bottom))] z-10 flex items-center justify-between gap-2 rounded-xl border border-primary/30 bg-white p-2 sm:p-3 text-gray-900 shadow-md">
+              <div className="min-w-0">
+                <div className="text-xs text-gray-600">
+                  {flightFilter === 'all' ? 'All flights' : formatFlight(flightFilter)} · {selectedDate
+                    ? new Date(selectedDate + 'T12:00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })
+                    : 'Choose date'}
+                </div>
+                <div aria-live="polite" className="text-sm font-semibold tabular-nums sm:text-base">{presentCount} of {visibleCadets.length} present</div>
+              </div>
+              <Button className="h-11 shrink-0 px-3"
+                onClick={saveAttendanceBulk} disabled={bulkSubmitting || !selectedDate || !visibleCadets.length}>
+                {bulkSubmitting ? 'Saving…' : 'Save register'}
+              </Button>
+            </div>
+
             {bulkErrors.length > 0 && (
               <div className="mt-3 text-sm text-red-600">
                 <div className="flex items-center justify-between">
                   <div>Failed to save {bulkErrors.length} records:</div>
                   <div>
-                    <Button size="sm" variant="outline" onClick={async () => {
-                      if (bulkFailedEntries.length === 0) return;
-                      setBulkSubmitting(true);
-                      try {
-                        const retryResults = await Promise.all(bulkFailedEntries.map(async (entry: any) => {
-                          try {
-                            const existingRecords = JSON.parse(localStorage.getItem('attendance') || '[]');
-                            const newRecord = {
-                              ...entry,
-                              id: `attn_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
-                              createdAt: new Date().toISOString(),
-                              submittedBy: 'local_user'
-                            };
-                            existingRecords.push(newRecord);
-                            localStorage.setItem('attendance', JSON.stringify(existingRecords));
-                            return { ok: true, cadetName: entry.cadetName };
-                          } catch (err: any) {
-                            return { ok: false, cadetName: entry.cadetName, reason: String(err), entry };
-                          }
-                        }));
-
-                        const stillFailed = retryResults.filter(r => !r.ok);
-                        if (stillFailed.length > 0) {
-                          setBulkErrors(stillFailed.map(s => ({ cadetName: s.cadetName, reason: s.reason })));
-                          setBulkFailedEntries(stillFailed.map((s: any) => s.entry));
-                          toast.error(`Retry completed: ${stillFailed.length} failures remain`);
-                        } else {
-                          setBulkErrors([]);
-                          setBulkFailedEntries([]);
-                          toast.success('All failed entries retried successfully');
-                        }
-                        fetchAttendance();
-                      } catch (err) {
-                        console.error('Retry failed', err);
-                        toast.error('Retry failed');
-                      } finally {
-                        setBulkSubmitting(false);
-                      }
-                    }}>Retry Failed</Button>
+                    <Button size="sm" variant="outline" disabled={!failedBatch || bulkSubmitting}
+                      onClick={() => failedBatch && submitBatch(failedBatch)}>Retry Failed</Button>
                   </div>
                 </div>
                 <ul className="list-disc pl-5 mt-1">

@@ -3,7 +3,7 @@ import { Bell } from 'lucide-react';
 import { Button } from './ui/button';
 import { Badge } from './ui/badge';
 import { ScrollArea } from './ui/scroll-area';
-import { api } from '../../utils/api';
+import { useFlightSession } from './FlightSession';
 
 interface Notification {
   id: string;
@@ -19,6 +19,7 @@ interface Props {
 }
 
 export function NotificationCenter({ accessToken }: Props) {
+  const { api } = useFlightSession();
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const [open, setOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
@@ -33,11 +34,9 @@ export function NotificationCenter({ accessToken }: Props) {
   };
 
   useEffect(() => {
-    if (!accessToken) return;
-    fetchNotifications();
-    const timer = setInterval(fetchNotifications, 120000); // Poll every 2 min
-    return () => clearInterval(timer);
-  }, [accessToken]);
+    // Notifications are currently fetched on demand.
+    if (accessToken && open) fetchNotifications();
+  }, [accessToken, open]);
 
   // Close dropdown when clicking outside
   useEffect(() => {
@@ -84,7 +83,7 @@ export function NotificationCenter({ accessToken }: Props) {
       <Button 
         variant="ghost" 
         size="icon" 
-        className="relative cursor-pointer"
+        aria-label="Notifications" className="relative cursor-pointer text-white"
         onClick={() => setOpen(!open)}
       >
         <Bell className="h-5 w-5" />
@@ -96,7 +95,7 @@ export function NotificationCenter({ accessToken }: Props) {
       </Button>
 
       {open && (
-        <div className="absolute right-0 mt-2 w-96 bg-white rounded-lg border border-gray-200 shadow-lg z-50">
+        <div className="fixed right-3 mt-2 w-[min(24rem,94vw)] text-foreground sm:absolute sm:right-0 bg-white rounded-lg border border-gray-200 shadow-lg z-50">
           <div className="flex items-center justify-between p-4 border-b">
             <h3 className="font-semibold">Notifications</h3>
             {unreadCount > 0 && (

@@ -56,7 +56,7 @@ export function Presentation() {
   };
 
   // Calculate flight totals
-  const flightTotals = cadets.reduce((acc: any, cadet) => {
+  const flightTotals = cadets.reduce<Record<string, number>>((acc, cadet) => {
     const flightNum = cadet.flight || 'Unknown';
     acc[flightNum] = (acc[flightNum] || 0) + (cadet.points || 0);
     return acc;

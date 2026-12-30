@@ -3,7 +3,7 @@ import { useState } from 'react';
 import { sanitizePermissionOverrides } from './permissions';
 import { clearAdminSafeguardToken } from './adminSafeguard';
 
-const API_URL = import.meta.env.VITE_API_URL || 'https://flightpoints.uk/api';
+const API_URL = import.meta.env.VITE_API_URL || '/api';
 
 function decodeJwtPayload(token: string): any | null {
   try {
@@ -11,7 +11,8 @@ function decodeJwtPayload(token: string): any | null {
     if (!payloadBase64) return null;
     const normalized = payloadBase64.replace(/-/g, '+').replace(/_/g, '/');
     const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
-    return JSON.parse(atob(padded));
+    const bytes = Uint8Array.from(atob(padded), character => character.charCodeAt(0));
+    return JSON.parse(new TextDecoder().decode(bytes));
   } catch {
     return null;
   }
@@ -37,7 +38,8 @@ export async function login(email: string, password: string): Promise<User> {
     body: JSON.stringify({ email, password }),
   });
   if (!res.ok) {
-    throw new Error('Login failed');
+    const result = await res.json().catch(() => null);
+    throw new Error(result?.error || 'Login failed');
   }
   const data = await res.json();
   if (data.token) {
@@ -45,7 +47,8 @@ export async function login(email: string, password: string): Promise<User> {
     
     // Decode JWT to extract user data
     try {
-      const payload = JSON.parse(atob(data.token.split('.')[1]));
+      const payload = decodeJwtPayload(data.token);
+      if (!payload) throw new Error('Invalid sign-in response');
       const permissionOverrides = sanitizePermissionOverrides(payload.permissions);
       const user = {
         id: payload.id,
@@ -55,7 +58,6 @@ export async function login(email: string, password: string): Promise<User> {
         user_metadata: {
           name: payload.name,
           role: payload.role,
-          // cadetName: if the account is linked to a cadet, user.name IS the cadet name
           cadetName: payload.cadetName || (payload.cadetId ? payload.name : undefined),
           cadetId: payload.cadetId,
           flight: payload.flight,

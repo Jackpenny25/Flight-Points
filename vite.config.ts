@@ -10,6 +10,7 @@ export default defineConfig({
   // If you prefer an explicit base for deployment, set the VITE_BASE env var
   // and it will be picked up during the build (e.g. VITE_BASE="/Flight-Points/").
   base: process.env.VITE_BASE ?? './',
+  server: { proxy: { '/api': 'http://127.0.0.1:3001' } },
   plugins: [
     // The React and Tailwind plugins are both required for Make, even if
     // Tailwind is not being actively used – do not remove them

@@ -22,6 +22,7 @@ Always test using `npm run build` and `npm run server` at the end of large chang
 ### Optional Deep Context (load only when needed)
 - Primary context lives in this file.
 - For deeper handover/system context, use `.github/copilot-context/INDEX.md`.
+- Start with `.github/copilot-context/00-project-overview.md` for the comprehensive repository-safe product, architecture, API, security, deployment, and handover overview.
 - Read the context pack only when normal instructions are not enough.
 
 ---
@@ -507,3 +508,44 @@ Entry template (copy for each chat):
        - `generateTotpCodes` window includes previous/current/next time slot (±1); in theory two of those three codes could be entered without waiting, but authenticator apps only display one code at a time so this is acceptable.
        - Backup codes are NOT accepted for dual-TOTP — only 6-digit authenticator codes.
     Suggested context destinations: `30-api-db-reference.md`, `40-security-history-and-decisions.md`, `50-feature-behavior.md`
+
+- Date: 2026-12-30
+   Chat summary: Created a comprehensive repository-safe project overview and linked it into the context index and primary Copilot instructions.
+   Files touched: `.github/copilot-context/00-project-overview.md`, `.github/copilot-context/INDEX.md`, `.github/copilot-context/10-system-profile.md`, `.github/copilot-instructions.md`
+   Behavior/decision changes:
+     - Added a dedicated single overview covering product purpose, frontend modules, roles, permissions, auth, points, attendance, rewards, tickets, leaderboards/reports/presentation, data model, API surface, security/privacy posture, deployment, control panel, validation, repository rules, removed features, and source map.
+     - Linked the overview as the first deep-context document after the usage file.
+     - Documented current known hardening gaps, including public upload serving and privacy-policy wording that conflicts with the API-backed/no-local-mode repository rule.
+   Validation performed:
+     - Reviewed existing context files, frontend component inventory, API route inventory, schema, permissions, privacy policy, and control-panel documentation before writing.
+     - Verified the new overview and context links were added successfully.
+   Risks or follow-up:
+     - The overview is deliberately repository-safe and does not contain secrets or environment values.
+     - Privacy-policy storage wording and uploaded-evidence access model should be reconciled separately before public/legal reliance.
+     - Future changes should update the overview and relevant structured context files, not only the temporary inbox.
+   Suggested context destinations: `00-project-overview.md`, `INDEX.md`, `10-system-profile.md`
+
+- Date: 2026-12-30
+   Chat summary: Reviewed the signed-in website and control panel and repaired attendance, points, ticket evidence, accounts, dependency and panel issues in the working tree.
+   Behavior/decision changes:
+   - Save and retry attendance through the API. Register writes and attendance points are transactional. A repeated save can reuse the same request ID. A cadet can receive one attendance award per date.
+   - Dragging a cadet between flights now persists through the API. Fractional manual awards use a numeric database column and keep 0.5 point increments.
+   - Account creation requires the admin safeguard. Password resets invalidate old bearer sessions. Apply current account permissions to authenticated requests.
+   - Store ticket evidence as a private attachment and serve it to the ticket owner or a reviewer. The public upload URL returns 404. Review a ticket only once.
+   - Panel log streams use the session header. The panel binds to loopback by default for the Cloudflare Tunnel. Set PANEL_BIND_HOST explicitly only if a different deployment requires it.
+   Validation performed: TypeScript, Vite build, npm audit and isolated PostgreSQL and panel smoke checks. Production reviewed in Chrome. The working tree changes still need deployment verification.
+   Follow-up: Verify existing evidence links, deploy and backup task status, and the production panel tunnel. TeamViewer is outside this work.
+   Suggested context destinations: 20-operations-runbook.md, 30-api-db-reference.md, 40-security-history-and-decisions.md, 50-feature-behavior.md, 60-open-items-and-handover.md.
+
+- Date: 2026-12-30
+   Chat summary: Added role specific Home, sticky register controls, inclusive leaderboard dates, separate awards and attendance totals, expandable joint winners, and a panel restart menu with confirmed maintenance times.
+   Behavior: Load admin and presentation screens on demand. Verified accounts have independent quotas on shared WiFi. Retain account lockout and network limits for failed logins. Group concurrent leaderboard reads by date range. Batch attendance writes inside the register transaction.
+   Validation: TypeScript and build passed. In an isolated PostgreSQL test, 100 synthetic cadet accounts shared one address for 500 successful requests covering username lookup, login, home and two leaderboard reads. Also checked 48 regression requests, competing register submissions and retries, private totals, independent quotas, and simulated panel success and failure logs. These are local results only.
+   Handover: Apply the optional summary indexes for existing databases as described in 30-api-db-reference.md. Build and deploy the client and API together. Check a real phone and production traffic after deployment. Verify the backup schedule separately. No scheduled tasks changed.
+
+- Date: 2026-12-30
+   Chat summary: Added Preview roles for admin and Flight Point Lead accounts. The demo uses a separate in memory client with sample records. Added shared navy and teal styling across the main site.
+   Files: Dashboard, RolePreview, FlightSession, demoSession, shared role components and styles. See 00-project-overview.md for behaviour and isolation rules.
+   Validation: Rendered the React dashboard in a temporary DOM test, exercised all three roles and a sample award, verified no network activity during preview and confirmed admin relock on return. Check layout on real mobile devices before rollout.
+
+- 2026-12-30. Restored the original blue and white theme, navigation and sign in styling. Retained the navy header and teal line by request. Role previews and the sticky register remain available. TypeScript, build and the three role demo checks passed.

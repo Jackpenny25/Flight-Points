@@ -1,5 +1,10 @@
 # System Profile
 
+Last verified: 2026-12-30
+
+For the complete repository-safe overview, start with
+[00-project-overview.md](./00-project-overview.md).
+
 ## Core stack
 - Frontend: React + TypeScript + Vite + Tailwind + shadcn/ui
 - Backend: Express + TypeScript in server/server.ts

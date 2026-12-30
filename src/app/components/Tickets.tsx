@@ -8,7 +8,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '.
 import { Badge } from './ui/badge';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from './ui/dialog';
 import { MessageSquare } from 'lucide-react';
-import { api } from '../../utils/api';
+import { useFlightSession } from './FlightSession';
 import { toast } from 'sonner';
 
 interface TicketsProps {
@@ -16,6 +16,7 @@ interface TicketsProps {
 }
 
 export function Tickets({ accessToken }: TicketsProps) {
+  const { api, preview } = useFlightSession();
   const [category, setCategory] = useState('Badge');
   const [type, setType] = useState<'Request'|'Issue'>('Request');
   const [description, setDescription] = useState('');
@@ -50,19 +51,15 @@ export function Tickets({ accessToken }: TicketsProps) {
     if (!description.trim()) return;
     setSubmitting(true);
     try {
-      // Optional: upload file to server-managed storage
-      let uploadedUrl: string | null = null;
-      if (file) {
-        // Upload via server to bypass Storage RLS
-        const fd = new FormData();
-        fd.append('file', file);
-        const upData = await api.uploadTicketEvidence(fd);
-        uploadedUrl = upData.url || null;
-      }
-
-      const result = await api.createTicket({ type, category, description, evidenceUrl: uploadedUrl || evidenceUrl });
-      if (result?.error) {
-        toast.error(`Failed: ${result.detail || result.error}`);
+      const form = new FormData();
+      form.set('type', type);
+      form.set('category', category);
+      form.set('description', description);
+      if (file) form.set('file', file);
+      else if (evidenceUrl) form.set('evidenceUrl', evidenceUrl);
+      const result = await api.createTicket(form);
+      if (!result?.ticket) {
+        toast.error(result?.error || 'Could not submit ticket');
         return;
       }
       toast.success('Ticket submitted');
@@ -86,12 +83,12 @@ export function Tickets({ accessToken }: TicketsProps) {
   const addComment = async () => {
     if (!commentText.trim() || !selectedTicket) return;
     try {
-      await api.updateTicket(selectedTicket.id, { action: 'comment', comment: commentText });
+      const result = await api.updateTicket(selectedTicket.id, { action: 'comment', comment: commentText });
+      if (!result?.ticket) throw new Error(result?.error || 'Could not add comment');
+      setSelectedTicket(result.ticket);
       toast.success('Comment added');
       setCommentText('');
       await fetchTickets();
-      const updated = tickets.find(t => t.id === selectedTicket.id);
-      if (updated) setSelectedTicket(updated);
     } catch (e) {
       console.error('Comment error', e);
       toast.error('Failed to add comment');
@@ -145,12 +142,14 @@ export function Tickets({ accessToken }: TicketsProps) {
               <Textarea value={description} onChange={(e) => setDescription(e.target.value)} rows={3} placeholder="Describe what you earned and when" required />
             </div>
             <div>
+              {preview ? <p className="text-sm text-muted-foreground">Evidence uploads are off in the demo.</p> : <>
                 <label className="text-sm font-medium">Evidence</label>
                 <div className="flex gap-2">
                   <Input type="file" accept="image/*" onChange={(e) => setFile(e.target.files?.[0] || null)} />
                 </div>
                 <p className="text-xs text-muted-foreground mt-1">You can upload a photo, or paste a link below.</p>
                 <Input className="mt-2" type="url" value={evidenceUrl} onChange={(e) => setEvidenceUrl(e.target.value)} placeholder="Optional link to evidence" />
+              </>}
             </div>
             <Button type="submit" disabled={submitting}>{submitting ? 'Submitting...' : 'Submit Ticket'}</Button>
           </form>
@@ -187,7 +186,11 @@ export function Tickets({ accessToken }: TicketsProps) {
                       <TableCell>{t.category}</TableCell>
                       <TableCell className="max-w-[420px] truncate" title={t.description}>{t.description}</TableCell>
                       <TableCell>
-                        {t.evidenceUrl ? (
+                        {t.hasAttachment ? (
+                          <Button variant="link" size="sm" onClick={() => api.downloadTicketEvidence(t.id).catch(() => toast.error('Could not download evidence'))}>
+                            Download evidence
+                          </Button>
+                        ) : t.evidenceUrl ? (
                           <a href={t.evidenceUrl} target="_blank" rel="noreferrer" className="text-primary underline">View</a>
                         ) : (
                           <span className="text-muted-foreground">-</span>

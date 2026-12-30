@@ -1,17 +1,18 @@
 import { useState, useEffect } from 'react';
-import { api } from '../../utils/api';
+import { useFlightSession } from './FlightSession';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from './ui/table';
 import { Badge } from './ui/badge';
 import { formatFlight } from './ui/utils';
 import { Trophy, Award, TrendingUp } from 'lucide-react';
-import { toast } from 'sonner';
+import { Button } from './ui/button';
+import { Input } from './ui/input';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs';
 import { AttendanceReports } from './AttendanceReports';
 
 interface LeaderboardsData {
-  cadetLeaderboard: Array<{ name: string; points: number; flight: string }>;
-  flightLeaderboard: Array<{ flight: string; points: number }>;
+  detailedLeaderboard: Array<{ name: string; totalPoints: number; attendancePoints: number; flightPoints: number }>;
+  flightLeaderboard: Array<{ flight: string; points: number; attendancePoints: number; flightPoints: number }>;
   recentPoints: Array<any>;
   winningCadet?: { name: string; points: number };
   winningFlight?: { flight: string; points: number };
@@ -20,55 +21,86 @@ interface LeaderboardsData {
 }
 
 interface LeaderboardsProps {
-  userRole?: string;
+  canViewAttendanceReports?: boolean;
 }
 
-export function Leaderboards({ userRole }: LeaderboardsProps) {
+export function Leaderboards({ canViewAttendanceReports = false }: LeaderboardsProps) {
+  const { api } = useFlightSession();
   const [data, setData] = useState<LeaderboardsData | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [expandTies, setExpandTies] = useState(false);
+  const [start, setStart] = useState('');
+  const [end, setEnd] = useState('');
+  const [range, setRange] = useState({ start: '', end: '' });
+  const [error, setError] = useState('');
+
+  function apply(from: string, until: string) {
+    setStart(from);
+    setEnd(until);
+    setExpandTies(false);
+    setRange({ start: from, end: until });
+    setData(null);
+    setError('');
+  }
 
   useEffect(() => {
-    fetchLeaderboards();
-    // Refresh every 30 seconds
-    const interval = setInterval(fetchLeaderboards, 120000);
-    return () => clearInterval(interval);
-  }, []);
-
-  const fetchLeaderboards = async () => {
-    setLoading(true);
-    try {
-      const result = await api.getLeaderboards();
-      setData(result);
-    } catch (error) {
-      toast.error('Failed to fetch leaderboards');
-    } finally {
-      setLoading(false);
+    let current = true;
+    let busy = false;
+    async function refresh() {
+      if (document.hidden || busy) return;
+      busy = true;
+      try {
+        const result = await api.getLeaderboards(range);
+        if (!Array.isArray(result.detailedLeaderboard)) throw new Error();
+        if (current) {
+          setData(result);
+          setError('');
+        }
+      } catch {
+        if (current) setError('Couldn’t refresh the leaderboard. Select Apply to retry.');
+      } finally {
+        busy = false;
+      }
     }
-  };
+    refresh();
+    const interval = setInterval(refresh, 120000 + Math.random() * 15000);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      current = false;
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [range]);
 
-  if (loading) {
-    return (
-      <div className="text-center py-12">
-        <div className="text-gray-600">Loading leaderboards...</div>
-      </div>
-    );
-  }
-
-  if (!data) {
-    return (
-      <div className="text-center py-12">
-        <div className="text-gray-600">No data available</div>
-      </div>
-    );
-  }
-
+  const dateLabel = (value: string) => new Date(value + 'T12:00:00').toLocaleDateString('en-GB');
   return (
     <Tabs defaultValue="points" className="space-y-6">
-      <TabsList className={`grid w-full ${userRole === 'cadet' ? 'grid-cols-1' : 'grid-cols-2'}`}>
+      <TabsList className={`grid w-full ${!canViewAttendanceReports ? 'grid-cols-1' : 'grid-cols-2'}`}>
         <TabsTrigger value="points">Points Leaderboards</TabsTrigger>
-        {userRole !== 'cadet' && <TabsTrigger value="attendance">Attendance Reports</TabsTrigger>}
+        {canViewAttendanceReports && <TabsTrigger value="attendance">Attendance Reports</TabsTrigger>}
       </TabsList>
       <TabsContent value="points" className="space-y-6">
+        <form className="rounded-xl border bg-white p-4 shadow-sm" onSubmit={event => {
+          event.preventDefault();
+          apply(start, end);
+        }}>
+          <div className="grid grid-cols-2 items-end gap-3 sm:flex sm:flex-wrap">
+            <label className="col-span-2 min-w-0 space-y-1 text-sm min-[420px]:col-span-1">From
+              <Input type="date" value={start} max={end || undefined} onChange={e => setStart(e.target.value)} />
+            </label>
+            <label className="col-span-2 min-w-0 space-y-1 text-sm min-[420px]:col-span-1">To
+              <Input type="date" value={end} min={start || undefined} onChange={e => setEnd(e.target.value)} />
+            </label>
+            <Button type="submit">Apply</Button>
+            <Button type="button" variant="outline" onClick={() => apply('', '')}>All time</Button>
+          </div>
+          <p className="mt-3 text-sm text-slate-600" aria-live="polite">
+            {!range.start && !range.end ? 'Showing all time' :
+              [range.start && 'From ' + dateLabel(range.start), range.end && 'Up to and including ' + dateLabel(range.end)].filter(Boolean).join(' · ')}
+          </p>
+        </form>
+        {error && <p role="alert">{error}</p>}
+        {!data && !error && <p role="status">Loading leaderboards…</p>}
+        {data && <>
         {/* Winners Cards */}
         <div className="grid gap-4 md:grid-cols-2">
           <Card className="border-yellow-200 bg-gradient-to-br from-yellow-50 to-white">
@@ -111,12 +143,18 @@ export function Leaderboards({ userRole }: LeaderboardsProps) {
               {data.winnersCadets && data.winnersCadets.length > 0 ? (
                 <div className="space-y-3">
                   <div className="flex flex-wrap gap-2">
-                    {data.winnersCadets.map((c: any) => (
+                    {data.winnersCadets.slice(0, expandTies ? undefined : 4).map(c => (
                       <Badge key={c.name} variant="default" className="text-lg font-bold px-3 py-1">
                         {c.name}
                       </Badge>
                     ))}
                   </div>
+                  {data.winnersCadets.length > 4 && (
+                    <button className="text-sm font-medium text-blue-800 underline" aria-expanded={expandTies}
+                      onClick={() => setExpandTies(open => !open)}>
+                      {expandTies ? 'Show fewer names' : `Show all ${data.winnersCadets.length} joint winners`}
+                    </button>
+                  )}
                   <p className="text-2xl font-semibold text-blue-800">{data.winnersCadets[0].points} points</p>
                 </div>
               ) : data.winningCadet ? (
@@ -149,15 +187,21 @@ export function Leaderboards({ userRole }: LeaderboardsProps) {
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {data.flightLeaderboard.map((entry: any, index: number) => (
+                    {data.flightLeaderboard.map(entry => (
                       <TableRow key={entry.flight}>
                         <TableCell className="font-medium">
                           {entry.points === data.flightLeaderboard[0].points && (
                             <Trophy className="inline size-4 text-yellow-600 mr-1" />
                           )}
-                          #{index + 1}
+                          #{data.flightLeaderboard.findIndex(row => row.points === entry.points) + 1}
                         </TableCell>
-                        <TableCell className="font-medium">{formatFlight(entry.flight)}</TableCell>
+                        <TableCell className="whitespace-normal font-medium">
+                          {formatFlight(entry.flight)}
+                          <div className="mt-1 text-xs font-normal text-slate-600">
+                            <span className="inline-block text-blue-800">{entry.flightPoints} award pts</span>
+                            {' · '}<span className="inline-block text-teal-800">{entry.attendancePoints} attendance pts</span>
+                          </div>
+                        </TableCell>
                         <TableCell className="text-right">
                           <Badge variant={entry.points === data.flightLeaderboard[0].points ? 'default' : 'secondary'}>
                             {entry.points}
@@ -168,7 +212,7 @@ export function Leaderboards({ userRole }: LeaderboardsProps) {
                   </TableBody>
                 </Table>
               ) : (
-                <div className="text-center py-8 text-gray-500">No flights recorded yet</div>
+                <div className="text-center py-8 text-gray-500">No flight points in this period</div>
               )}
             </CardContent>
           </Card>
@@ -176,10 +220,10 @@ export function Leaderboards({ userRole }: LeaderboardsProps) {
           <Card>
             <CardHeader>
               <CardTitle>Cadet Leaderboard</CardTitle>
-              <CardDescription>Top 10 cadets by points</CardDescription>
+              <CardDescription>Top 10 cadets by total points</CardDescription>
             </CardHeader>
             <CardContent>
-              {data.cadetLeaderboard && data.cadetLeaderboard.length > 0 ? (
+              {data.detailedLeaderboard && data.detailedLeaderboard.length > 0 ? (
                 <Table>
                   <TableHeader>
                     <TableRow>
@@ -189,18 +233,24 @@ export function Leaderboards({ userRole }: LeaderboardsProps) {
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {data.cadetLeaderboard.slice(0, 10).map((entry: any, index: number) => (
+                    {data.detailedLeaderboard.slice(0, 10).map(entry => (
                       <TableRow key={entry.name}>
                         <TableCell className="font-medium">
-                          {entry.points === data.cadetLeaderboard[0].points && (
+                          {entry.totalPoints === data.detailedLeaderboard[0].totalPoints && (
                             <Award className="inline size-4 text-blue-600 mr-1" />
                           )}
-                          #{index + 1}
+                          #{data.detailedLeaderboard.findIndex(row => row.totalPoints === entry.totalPoints) + 1}
                         </TableCell>
-                        <TableCell className="font-medium">{entry.name}</TableCell>
+                        <TableCell className="whitespace-normal font-medium">
+                          {entry.name}
+                          <div className="mt-1 text-xs font-normal text-slate-600">
+                            <span className="inline-block text-blue-800">{entry.flightPoints} award pts</span>
+                            {' · '}<span className="inline-block text-teal-800">{entry.attendancePoints} attendance pts</span>
+                          </div>
+                        </TableCell>
                         <TableCell className="text-right">
-                          <Badge variant={entry.points === data.cadetLeaderboard[0].points ? 'default' : 'secondary'}>
-                            {entry.points}
+                          <Badge variant={entry.totalPoints === data.detailedLeaderboard[0].totalPoints ? 'default' : 'secondary'}>
+                            {entry.totalPoints}
                           </Badge>
                         </TableCell>
                       </TableRow>
@@ -208,7 +258,7 @@ export function Leaderboards({ userRole }: LeaderboardsProps) {
                   </TableBody>
                 </Table>
               ) : (
-                <div className="text-center py-8 text-gray-500">No cadets recorded yet</div>
+                <div className="text-center py-8 text-gray-500">No cadet points in this period</div>
               )}
             </CardContent>
           </Card>
@@ -235,7 +285,7 @@ export function Leaderboards({ userRole }: LeaderboardsProps) {
                       </div>
                       <p className="text-sm text-gray-600">{point.reason}</p>
                       <p className="text-xs text-gray-500 mt-1">
-                        {new Date(point.date).toLocaleDateString()} • {point.givenBy}
+                        {new Date(point.date).toLocaleDateString('en-GB')} • {point.givenBy}
                       </p>
                     </div>
                     <Badge variant={point.points >= 0 ? 'default' : 'destructive'} className="ml-4">
@@ -249,8 +299,9 @@ export function Leaderboards({ userRole }: LeaderboardsProps) {
             )}
           </CardContent>
         </Card>
+        </>}
       </TabsContent>
-      {userRole !== 'cadet' && (
+      {canViewAttendanceReports && (
         <TabsContent value="attendance">
           <AttendanceReports />
         </TabsContent>

@@ -137,13 +137,13 @@ export function PrivacyPolicyModal() {
                 <strong>Browser Storage (Your Device Only):</strong>
               </p>
               <ul className="list-disc list-inside space-y-1 text-gray-700 ml-2 mb-3">
-                <li><strong>localStorage:</strong> Caches cadet data, points, and attendance for offline access and faster performance.  Also stores file metadata indexes and UI preferences.  This data never leaves your device.</li>
+                <li><strong>localStorage:</strong> Stores your sign-in session and account details on this device. The website loads points, the roster and attendance from the server.</li>
                 <li><strong>sessionStorage:</strong> Stores temporary admin safeguard verification status and UI state (automatically cleared when browser closes)</li>
                 <li>You can clear browser storage at any time through your browser settings without affecting the central database</li>
               </ul>
 
               <p className="text-gray-700 mt-3">
-                <strong>Important:</strong> All data is stored on our own server. Data is <strong>not</strong> stored in source control repositories, third-party cloud platforms, or external databases. The only copy outside our server is the temporary cache in your own web browser.
+                <strong>Important:</strong> All data is stored on our own server. Data is <strong>not</strong> stored in source control repositories, third-party cloud platforms, or external databases. Ticket attachments are available to the account that submitted the ticket and authorised reviewers. Links you provide can lead to sites with their own privacy policies.
               </p>
               
               <p className="text-gray-700 mt-2">
@@ -179,7 +179,7 @@ export function PrivacyPolicyModal() {
                 <li><strong>Uploaded Evidence Files:</strong> Stored for the duration of the ticket lifecycle; deleted when tickets are resolved or during periodic resets</li>
                 <li><strong>User Accounts:</strong> All user accounts (staff, NCOs, cadets) remain active until manually deleted by administrators</li>
                 <li><strong>Notification Data:</strong> Retained for the duration of system use; removed during periodic resets</li>
-                <li><strong>Browser Cache:</strong> Persists in your browser until you manually clear it or the browser automatically clears it based on your settings</li>
+                <li><strong>Browser Cache:</strong> You can clear site storage at any time through your browser settings</li>
               </ul>
               <p className="text-gray-700 mt-2">
                 Data may be retained longer if required by applicable law or legal obligations. Cadets or parents/guardians may request early deletion of data by contacting the Data Protection Contact.
@@ -237,7 +237,7 @@ export function PrivacyPolicyModal() {
               </p>
               <ul className="list-disc list-inside space-y-1 text-gray-700 ml-2">
                 <li><strong>Session Storage:</strong> Maintains your login session and temporary admin safeguard verification status</li>
-                <li><strong>Local Storage:</strong> Caches application data for offline access, stores file metadata indexes, and UI preferences</li>
+                <li><strong>Local Storage:</strong> Stores the sign-in session and account details on your device</li>
                 <li><strong>Authentication Cookies:</strong> Our authentication system may set necessary cookies or tokens for login sessions</li>
               </ul>
               <p className="text-gray-700 mt-2">

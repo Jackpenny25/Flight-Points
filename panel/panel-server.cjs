@@ -30,7 +30,9 @@ const PANEL_DIR  = __dirname;
 })();
 
 // ─── Config ───────────────────────────────────────────────────────────────────
+const { isIP } = require('node:net');
 const PORT       = parseInt(process.env.PANEL_PORT || '4000', 10);
+const BIND_HOST = process.env.PANEL_BIND_HOST || '127.0.0.1';
 const PANEL_TOTP_SECRET = String(process.env.PANEL_TOTP_SECRET || process.env.ADMIN_TOTP_SECRET || '').trim();
 const ADMIN_BACKUP_CODE_MIN_LENGTH = parseInt(process.env.ADMIN_BACKUP_CODE_MIN_LENGTH || '24', 10);
 const ADMIN_BACKUP_CODE_PATH = path.join(ROOT, 'data', 'admin-backup-code.txt');
@@ -343,10 +345,19 @@ function validateSession(token) {
 
 // ─── Audit Log ────────────────────────────────────────────────────────────────
 const AUDIT_LOG_PATH = path.join(PANEL_LOG_DIR, 'panel-audit.log');
+function getClientIp(req) {
+  const peer = req.socket.remoteAddress || 'unknown';
+  const forwarded = req.headers['cf-connecting-ip'];
+  if (['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(peer) && typeof forwarded === 'string' && isIP(forwarded)) {
+    return forwarded;
+  }
+  return peer;
+}
+
 function auditLog(action, details, req) {
   try {
     fs.mkdirSync(PANEL_LOG_DIR, { recursive: true });
-    const ip = req ? (req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'unknown') : 'system';
+    const ip = req ? getClientIp(req) : 'system';
     const entry = `${new Date().toISOString()} [${ip}] ${action} ${typeof details === 'string' ? details : JSON.stringify(details)}${os.EOL}`;
     fs.appendFileSync(AUDIT_LOG_PATH, entry, 'utf8');
   } catch { /* audit must never crash the panel */ }
@@ -363,7 +374,7 @@ const AUTH_RATE_LIMITS = {
   'default':    60       // general API calls per minute
 };
 function checkAuthRateLimit(req, category) {
-  const ip = req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'unknown';
+  const ip = getClientIp(req);
   const key = `${ip}:${category}`;
   const limit = AUTH_RATE_LIMITS[category] || AUTH_RATE_LIMITS['default'];
   const now = Date.now();
@@ -386,10 +397,7 @@ setInterval(() => {
 
 function getToken(req) {
   const hdr = req.headers['x-panel-token'] || '';
-  if (hdr) return hdr;
-  const cookie = (req.headers.cookie || '').split(';')
-    .map(c => c.trim()).find(c => c.startsWith('panel_token='));
-  return cookie ? cookie.split('=').slice(1).join('=') : '';
+  return hdr;
 }
 
 // ─── Login Rate Limiting ──────────────────────────────────────────────────────
@@ -524,13 +532,17 @@ function json(res, status, data) {
   res.end(body);
 }
 
-function parseBody(req) {
-  return new Promise((resolve, reject) => {
-    let data = '';
-    req.on('data', chunk => { data += chunk; if (data.length > 20000) req.destroy(); });
-    req.on('end', () => { try { resolve(data ? JSON.parse(data) : {}); } catch { resolve({}); } });
-    req.on('error', reject);
-  });
+async function parseBody(req) {
+  let body = '';
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    body += chunk;
+    if (Buffer.byteLength(body) > 20000) {
+      throw Object.assign(new Error('Request body is too large'), { statusCode: 413 });
+    }
+  }
+  const data = body ? JSON.parse(body) : {};
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Expected a JSON object');
+  return data;
 }
 
 function isElevationRequiredDenied(requested) {
@@ -662,7 +674,7 @@ async function getTunnelSummary() {
 
 // POST /api/auth/login
 async function handleLogin(req, res, body) {
-  const ip = req.socket.remoteAddress || 'unknown';
+  const ip = getClientIp(req);
   if (isLocked(ip)) return json(res, 429, { error: `Too many attempts. Try again in ${PANEL_LOCKOUT_MINUTES} minutes.` });
   const submittedCode = String(body.code || body.totp || body.pin || '').trim();
   const tokens = generateTotp(PANEL_TOTP_SECRET) || [];
@@ -779,10 +791,10 @@ async function getTasksJson() {
         $list += [PSCustomObject]@{
           Key = $key
           Name = $name
-          State = $task.State.ToString()
+          State = [string]$task.State
           Enabled = [bool]$task.Settings.Enabled
-          LastRunTime = if($info){$info.LastRunTime.ToString('u')}else{''}
-          NextRunTime = if($info){$info.NextRunTime.ToString('u')}else{''}
+          LastRunTime = if($info -and $info.LastRunTime -gt [DateTime]'2000-01-01'){$info.LastRunTime.ToString('u')}else{''}
+          NextRunTime = if($info -and $info.NextRunTime -gt [DateTime]'2000-01-01'){$info.NextRunTime.ToString('u')}else{''}
           LastTaskResult = if($info){$info.LastTaskResult}else{$null}
         }
       } catch {
@@ -1148,7 +1160,10 @@ function resolveLogPath(type) {
 function handleGetLog(req, res, type) {
   const url    = new URL(req.url, `http://localhost`);
   const lines  = Math.min(parseInt(url.searchParams.get('lines') || '400', 10), 5000);
-  const logPath = resolveLogPath(type);
+  const requestedFile = url.searchParams.get('file');
+  const selected = requestedFile ? listLogs().find(file => file.path === requestedFile) : null;
+  if (requestedFile && !selected) return json(res, 404, { error: 'Log file not found' });
+  const logPath = selected?.path || resolveLogPath(type);
   if (!logPath || !fs.existsSync(logPath)) {
     return json(res, 200, { content: '(log file not found or empty)', path: logPath || '?', exists: false, size: 0, totalLines: 0 });
   }
@@ -1198,12 +1213,17 @@ function handleLogStream(req, res, type) {
     });
   } catch { /* watch not supported */ }
 
-  const hb = setInterval(() => { try { res.write(': heartbeat\n\n'); } catch { clearInterval(hb); } }, 20000);
-  req.on('close', () => { clearInterval(hb); try { watcher && watcher.close(); } catch { /* ignore */ } });
+  const token = getToken(req);
+  const hb = setInterval(() => {
+    const session = sessions.get(token);
+    if (!session || session.expiresAt <= Date.now()) return res.end();
+    res.write(': heartbeat\n\n');
+  }, 20000);
+  res.on('close', () => { clearInterval(hb); try { watcher && watcher.close(); } catch { /* ignore */ } });
 }
 
 // GET /api/logs/list
-function handleListLogs(req, res) {
+function listLogs() {
   const allLogs = [];
   const addDir = (dir, label) => {
     if (!fs.existsSync(dir)) return;
@@ -1212,7 +1232,8 @@ function handleListLogs(req, res) {
         if (!f.endsWith('.log')) return;
         const fp = path.join(dir, f);
         try {
-          const stat = fs.statSync(fp);
+          const stat = fs.lstatSync(fp);
+          if (!stat.isFile() || stat.isSymbolicLink()) return;
           allLogs.push({ name: f, path: fp, size: stat.size, modified: stat.mtime.toISOString(), type: label });
         } catch { /* skip */ }
       });
@@ -1227,7 +1248,7 @@ function handleListLogs(req, res) {
   // Deduplicate by path
   const seen = new Set();
   const unique = allLogs.filter(l => { if (seen.has(l.path)) return false; seen.add(l.path); return true; });
-  json(res, 200, unique.sort((a, b) => new Date(b.modified) - new Date(a.modified)));
+  return unique.sort((a, b) => new Date(b.modified) - new Date(a.modified));
 }
 
 // ─── Database ─────────────────────────────────────────────────────────────────
@@ -1494,13 +1515,41 @@ async function handlePortCheck(req, res) {
 }
 
 // ─── Deploy Status JSON ───────────────────────────────────────────────────────
+// Only trust completion messages emitted by the two maintenance scripts.
+// Limit reads on servers with a long history of scheduled tasks.
+async function latestCompletion(folder, filename, completed, prerequisite) {
+  const dir = path.join(LOGS_ROOT, folder);
+  const entries = await fs.promises.readdir(dir).catch(() => []);
+  for (const file of entries.filter(name => filename.test(name)).sort().reverse().slice(0, 30)) {
+    let handle;
+    try {
+      handle = await fs.promises.open(path.join(dir, file), 'r');
+      const { size } = await handle.stat();
+      const buffer = Buffer.alloc(Math.min(size, 65536));
+      await handle.read(buffer, 0, buffer.length, size - buffer.length);
+      const tail = buffer.toString('utf8');
+      if (prerequisite && !prerequisite.test(tail)) continue;
+      const match = [...tail.matchAll(completed)].pop();
+      if (match) return match[1];
+    } catch { /* An unavailable log does not confirm success. */ }
+    finally { if (handle) await handle.close(); }
+  }
+  return null;
+}
+
 async function handleDeployStatus(req, res) {
   const fp = path.join(ROOT, 'data', 'deploy-status.json');
   const up = path.join(ROOT, 'data', 'uptime-status.json');
   let deploy = null, uptime = null;
-  try { deploy = JSON.parse(fs.readFileSync(fp, 'utf8')); } catch { /* not found */ }
-  try { uptime = JSON.parse(fs.readFileSync(up, 'utf8')); } catch { /* not found */ }
-  json(res, 200, { deploy, uptime });
+  try { deploy = JSON.parse(fs.readFileSync(fp, 'utf8').replace(/^\uFEFF/, '')); } catch { /* not found */ }
+  try { uptime = JSON.parse(fs.readFileSync(up, 'utf8').replace(/^\uFEFF/, '')); } catch { /* not found */ }
+  const [lastBackup, lastDeploy] = await Promise.all([
+    latestCompletion('Backup', /^backup-[\d_-]+\.log$/,
+      /^\[([\d: -]+)\] Done\.\s*$/gm, /^\[[\d: -]+\] Database backup complete: .+ \([1-9]\d* bytes\)\s*$/m),
+    deploy?.status === 'success' && deploy.timestamp ? deploy.timestamp :
+      latestCompletion('Deploy', /^auto-deploy-[\d_-]+\.log$/, /^\[([\d: -]+)\] === Deployment complete ===\s*$/gm),
+  ]);
+  json(res, 200, { deploy, uptime, lastBackup, lastDeploy });
 }
 
 // ─── NSSM Info ────────────────────────────────────────────────────────────────
@@ -1549,7 +1598,7 @@ function serveHtml(res) {
 }
 
 // ─── Main Request Dispatcher ──────────────────────────────────────────────────
-const server = http.createServer(async (req, res) => {
+async function handleRequest(req, res) {
   const { method } = req;
   const parsed = new URL(req.url, `http://localhost`);
   const p = parsed.pathname.replace(/\/+$/, '') || '/';
@@ -1560,7 +1609,14 @@ const server = http.createServer(async (req, res) => {
 
   // Body
   let body = {};
-  if (method === 'POST' || method === 'PUT') body = await parseBody(req);
+  if (method === 'POST' || method === 'PUT') {
+    try {
+      body = await parseBody(req);
+    } catch (error) {
+      req.resume();
+      return json(res, error.statusCode || 400, { error: error.statusCode ? error.message : 'Invalid JSON body' });
+    }
+  }
 
   // ── Auth routes (no token required) ──
   if (method === 'POST' && p === '/api/auth/login')  return handleLogin(req, res, body);
@@ -1614,7 +1670,7 @@ const server = http.createServer(async (req, res) => {
   if (method === 'POST' && p === '/api/commands/run')     return handleCommandRun(req, res, body);
 
   // Logs
-  if (method === 'GET'  && p === '/api/logs')            return handleListLogs(req, res);
+  if (method === 'GET'  && p === '/api/logs')            return json(res, 200, listLogs());
   const logStream = p.match(/^\/api\/logs\/([a-z0-9-]+)\/stream$/);
   if (method === 'GET' && logStream)                     return handleLogStream(req, res, logStream[1]);
   const logMatch = p.match(/^\/api\/logs\/([a-z0-9-]+)$/);
@@ -1650,10 +1706,18 @@ const server = http.createServer(async (req, res) => {
   if (method === 'GET' && p === '/api/tunnel')           return handleTunnel(req, res);
 
   json(res, 404, { error: 'Not found' });
+}
+
+const server = http.createServer((req, res) => {
+  handleRequest(req, res).catch(error => {
+    console.error('[panel] Request failed:', error);
+    if (res.headersSent) res.end();
+    else json(res, 500, { error: 'The panel could not complete this request' });
+  });
 });
 
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`[panel] ✓ Flight-Points Control Panel on http://0.0.0.0:${PORT}`);
+server.listen(PORT, BIND_HOST, () => {
+  console.log(`[panel] ✓ Flight-Points Control Panel on http://${BIND_HOST}:${PORT}`);
   console.log(`[panel]   Project : ${ROOT}`);
   console.log(`[panel]   API port: ${API_PORT}`);
   console.log(`[panel]   Logs    : ${LOGS_ROOT}`);

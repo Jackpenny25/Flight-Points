@@ -8,7 +8,8 @@
 ## Key dedicated endpoints
 - /api/points
 - /api/my-points
-- /api/leaderboards
+- GET /api/home returns points, attendance totals and open ticket count for the current cadet. Disabled fields return null. Personal points and attendance require a linked roster record here.
+- GET /api/leaderboards accepts optional start and end in YYYY-MM-DD format. Both days are included. No dates returns the full competition. The existing flightPoints field holds awards excluding attendance. Flight totals use the flight recorded at award time.
 - /api/presentation-stats
 - /api/attendance/reports
 - /api/integrity-check
@@ -18,8 +19,9 @@
 - /api/points/recent-count
 - /api/tickets
 - /api/health
-- /api/upload
-- /api/upload/ticket-evidence
+- Multipart POST /api/tickets
+- Authenticated GET /api/tickets/:id/evidence
+- /api/my-attendance
 - /api/admin/verify-pin
 - /api/auth/users
 - /api/role-defaults
@@ -81,3 +83,9 @@
 
 ## Operator pitfall
 - TypeScript snippets for endpoints belong in server code, not SQL tools (DBeaver) or raw PowerShell.
+
+## Summary indexes and panel status
+
+For existing databases run each statement in `migrations/20261230_cadet_summary_indexes.sql` outside a transaction. The matching expression indexes are included in the fresh schema. The app still works before they are applied.
+
+The authenticated panel route `GET /api/deploy-status` returns lastBackup and lastDeploy alongside the latest attempt. Backup requires a positive database dump size and a completed run. Deployment uses the success status or the latest completion in the logs. The log fallback checks the last 64 KiB of each of the 30 newest matching files. A missing timestamp means success could not be confirmed. These indicators do not test restorability.

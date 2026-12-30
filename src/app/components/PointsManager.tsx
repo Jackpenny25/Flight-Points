@@ -1,7 +1,6 @@
 
 import { useState, useEffect, useMemo } from 'react';
-import { api } from '../../utils/api';
-import { getToken, getUser } from '../../utils/auth';
+import { useFlightSession } from './FlightSession';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { Label } from './ui/label';
@@ -35,6 +34,7 @@ interface PointsManagerProps {
 }
 
 export function PointsManager({ userRole, canEditPoints = false, canDeletePoints = false, canViewRecentPoints = false, canUseAdminPin = false }: PointsManagerProps) {
+  const { api, getUser, getToken, preview } = useFlightSession();
   const [points, setPoints] = useState<Point[]>([]);
   const [cadets, setCadets] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
@@ -429,6 +429,15 @@ export function PointsManager({ userRole, canEditPoints = false, canDeletePoints
           <form onSubmit={handleAddPoints} className="space-y-4">
             <div className="space-y-2">
               <Label htmlFor="names">Step 1: Enter Cadet Name(s)</Label>
+              {preview && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs text-muted-foreground">Try a sample cadet</span>
+                  {cadets.filter(c => !isPointGiver || c.flight === userFlight).map(c => (
+                    <Button key={c.id} type="button" variant="outline" size="sm"
+                      onClick={() => setMultipleNames(c.name)}>{c.name}</Button>
+                  ))}
+                </div>
+              )}
               <Textarea
                 id="names"
                 placeholder={isPointGiver

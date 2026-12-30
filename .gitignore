@@ -20,3 +20,5 @@ auto-deploy.log
 
 # Generated admin safeguard backup code (never commit)
 data/admin-backup-code.txt
+*.tsbuildinfo
+data/uploads/

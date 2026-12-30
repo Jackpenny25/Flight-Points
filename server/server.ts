@@ -7,10 +7,10 @@ import { fileURLToPath } from 'url';
 import multer from 'multer';
 import crypto from 'crypto';
 import dotenv from 'dotenv';
-import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
+import { rateLimit, ipKeyGenerator } from 'express-rate-limit';
 // Wrap ipKeyGenerator to satisfy keyGenerator's (req, res) => string signature
 const ipKeyGen = (req: import('express').Request) => ipKeyGenerator(req.ip ?? '');
-import { query } from './db';
+import { inTransaction, query } from './db';
 
 // --- Types ---
 import type { Request, Response, NextFunction } from 'express';
@@ -340,6 +340,9 @@ interface UserJwtPayload {
   name: string;
   role: string;
   permissions?: EffectivePermissions;
+  cadetName?: string;
+  flight?: string;
+  sessionVersion?: number;
   iat?: number;
   exp?: number;
 }
@@ -359,7 +362,7 @@ const _envFilePath = path.join(projectRoot, '.env.local');
 const _envFileExists = fs.existsSync(_envFilePath);
 console.log(`[startup] projectRoot: ${projectRoot}`);
 console.log(`[startup] .env.local: ${_envFilePath} (exists: ${_envFileExists})`);
-dotenv.config({ path: _envFilePath, override: true });
+dotenv.config({ path: _envFilePath, override: false });
 
 // Catch unhandled rejections so the process doesn't silently die mid-startup
 process.on('unhandledRejection', (reason) => {
@@ -380,7 +383,7 @@ const PORT = Number(process.env.PORT) || 3001;
 // Trust proxy (Cloudflare) - trust only first hop
 app.set('trust proxy', 1);
 
-const DATA_DIR = path.join(__dirname, '../data');
+const DATA_DIR = process.env.FLIGHT_POINTS_DATA_DIR || path.join(__dirname, '../data');
 const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 const DEFAULT_CENTRAL_LOG_ROOT = 'C:\\inetpub\\wwwroot\\Flight-Points\\Logs';
 const LOCAL_LOG_ROOT = path.join(projectRoot, 'Logs');
@@ -417,62 +420,90 @@ const SERVER_ERROR_LOG_FILE = path.join(SERVER_LOG_DIR, `server-errors-${new Dat
   }
 });
 // Configure multer for file uploads with security restrictions
-const ALLOWED_MIME_TYPES = new Set([
-  'image/jpeg', 'image/png', 'image/gif', 'image/webp',
-  'application/pdf',
-  'text/plain',
+const EVIDENCE_EXTENSIONS = new Map([
+  ['image/jpeg', '.jpg'], ['image/png', '.png'], ['image/gif', '.gif'], ['image/webp', '.webp'],
+  ['application/pdf', '.pdf'], ['text/plain', '.txt'],
 ]);
-const MAX_FILE_SIZE = 5 * 1024 * 1024; // 5 MB
-
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    cb(null, UPLOADS_DIR);
-  },
-  filename: (req, file, cb) => {
-    // Use a random name to prevent path-traversal and filename collisions
-    const ext = path.extname(file.originalname).toLowerCase().replace(/[^a-z0-9.]/g, '');
-    cb(null, `${crypto.randomUUID()}${ext}`);
-  }
-});
-const upload = multer({
-  storage,
-  limits: { fileSize: MAX_FILE_SIZE },
+const MAX_FILE_SIZE = 5 * 1024 * 1024;
+const uploadEvidence = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_FILE_SIZE, files: 1, fields: 4, fieldSize: 8192, parts: 5 },
   fileFilter: (_req, file, cb) => {
-    if (!ALLOWED_MIME_TYPES.has(file.mimetype)) {
-      return cb(new Error(`File type '${file.mimetype}' is not allowed. Accepted: JPEG, PNG, GIF, WebP, PDF, TXT.`));
-    }
+    if (!EVIDENCE_EXTENSIONS.has(file.mimetype)) return cb(new Error('Unsupported evidence file type'));
     cb(null, true);
   },
-});
+}).single('file');
+
+function parseTicketEvidence(req: Request, res: Response, next: NextFunction) {
+  if (!req.is('multipart/form-data')) return next();
+  uploadEvidence(req, res, error => {
+    if (!error) return next();
+    const tooLarge = error.code === 'LIMIT_FILE_SIZE';
+    res.status(tooLarge ? 413 : 400).json({ error: tooLarge ? 'Evidence must be 5 MB or smaller' : 'Invalid evidence upload' });
+  });
+}
 
 // Rate limiters
-// Paths exempt from general rate limit (polled frequently for badge counts)
-const RATE_LIMIT_EXEMPT_PATHS = new Set([
-  '/api/integrity-check/count',
-  '/api/tickets/count',
-  '/api/rewards/active-count',
-  '/api/points/recent-count',
-]);
+// A whole squadron may share one public IP. Only use the signed user ID
+// for quota accounting. requireAuth still checks current permissions and revocation.
+function sessionKey(req: Request, res: Response) {
+  const token = req.header('Authorization')?.match(/^Bearer (\S+)$/i)?.[1];
+  if (token) {
+    try {
+      const decoded = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
+      if (typeof decoded === 'object' && !decoded.purpose && isUuid(decoded.id)) {
+        res.locals.session = decoded;
+        return 'user:' + decoded.id;
+      }
+    } catch { /* Invalid credentials share the anonymous quota. */ }
+  }
+  return 'ip:' + ipKeyGen(req);
+}
 
-// General API rate limiter
 const apiLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000, // 15 minutes
+  windowMs: 15 * 60 * 1000,
   max: 300,
   message: { error: 'Too many requests, please try again later.' },
   standardHeaders: true,
   legacyHeaders: false,
-  keyGenerator: ipKeyGen, // Properly handles IPv6 addresses with Cloudflare proxy
-  skip: (req: any) => RATE_LIMIT_EXEMPT_PATHS.has(req.path),
+  keyGenerator: (req, res) => {
+    // Separate anonymous lookup and login budgets, including for stale clients.
+    const path = req.path.toLowerCase().replace(/\/$/, '');
+    if (path === '/auth/login' || path === '/auth/lookup-email') return path + ':' + ipKeyGen(req);
+    return sessionKey(req, res);
+  },
 });
 
-// Stricter limiter for auth endpoints
+// Bound concurrent guesses against one account, in addition to the lockout below.
 const authLimiter = rateLimit({
-  windowMs: 60 * 60 * 1000, // 1 hour
+  windowMs: 60 * 60 * 1000,
   max: 10,
   message: { error: 'Too many login attempts, please try again later.' },
   skipSuccessfulRequests: true,
-  keyGenerator: ipKeyGen // Properly handles IPv6 addresses
+  keyGenerator: req => String(req.body?.email || '').trim().toLowerCase().slice(0, 320),
 });
+
+// Count completed failures across accounts. Requests still waiting for bcrypt
+// must not count as failures for everyone on the same network.
+const networkFailures = new Map<string, { count: number; until: number }>();
+function limitFailedLogins(req: Request, res: Response, next: NextFunction) {
+  const key = ipKeyGen(req);
+  const previous = networkFailures.get(key);
+  if (previous && previous.until > Date.now() && previous.count >= 40) {
+    res.setHeader('Retry-After', Math.ceil((previous.until - Date.now()) / 1000));
+    return res.status(429).json({ error: 'Too many failed sign ins on this network. Please try again later.' });
+  }
+  res.once('finish', () => {
+    if (res.statusCode !== 401 && res.statusCode !== 429) return;
+    const now = Date.now();
+    const failures = networkFailures.get(key);
+    if (failures && failures.until > now) failures.count++;
+    else networkFailures.set(key, { count: 1, until: now + 15 * 60 * 1000 });
+  });
+  next();
+}
+
+const accountKey = (req: AuthRequest) => req.user!.id;
 
 // Rate limiter for admin PIN verification (brute-force protection)
 const pinLimiter = rateLimit({
@@ -488,7 +519,7 @@ const ticketLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
   max: 10,
   message: { error: 'Too many tickets submitted, please try again later.' },
-  keyGenerator: ipKeyGen,
+  keyGenerator: accountKey,
 });
 
 // Rate limiter for points awarding
@@ -496,7 +527,7 @@ const pointsLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
   max: 50,
   message: { error: 'Too many points awarded, please try again later.' },
-  keyGenerator: ipKeyGen,
+  keyGenerator: accountKey,
 });
 
 // Rate limiter for file uploads
@@ -514,6 +545,11 @@ interface LoginAttemptRecord {
   lockedUntil: number;
 }
 const loginAttempts = new Map<string, LoginAttemptRecord>();
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, record] of networkFailures) if (record.until <= now) networkFailures.delete(key);
+  for (const [key, record] of loginAttempts) if (record.lastFailure + LOGIN_ATTEMPT_WINDOW_MS < now) loginAttempts.delete(key);
+}, 15 * 60 * 1000).unref();
 const LOGIN_MAX_FAILURES = 5;
 const LOGIN_LOCKOUT_DURATION_MS = 15 * 60 * 1000; // 15 minutes
 const LOGIN_ATTEMPT_WINDOW_MS = 60 * 60 * 1000;   // 1 hour — failures reset after this
@@ -565,11 +601,8 @@ app.use(helmet({
   contentSecurityPolicy: {
     directives: {
       defaultSrc: ["'self'"],
-      // Vite emits inline <script type="module"> tags, so 'unsafe-inline' is required.
-      // Cloudflare Web Analytics beacon also needs its domain + bootstrap hash.
       scriptSrc: [
         "'self'",
-        "'unsafe-inline'",
         'https://static.cloudflareinsights.com',
       ],
       styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
@@ -609,41 +642,16 @@ app.use((_req, res, next) => {
   next();
 });
 
-// Middleware
-// Lock CORS to exact allowed origins (no wildcards)
-const ALLOWED_ORIGINS = [
-  'https://flightpoints.uk',
-  'https://api.flightpoints.uk',
-  ...(process.env.NODE_ENV !== 'production' ? ['http://localhost:5173', 'http://localhost:3001'] : []),
-];
-app.use(cors({
-  origin: (origin, callback) => {
-    // Allow requests with no origin (server-to-server, curl, etc.)
-    if (!origin || ALLOWED_ORIGINS.includes(origin)) {
-      callback(null, true);
-    } else {
-      callback(new Error('Not allowed by CORS'));
-    }
-  },
-  credentials: true,
-  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization']
-}));
-app.use(express.json({ limit: '1mb' }));
-
 // Serve static assets BEFORE CORS middleware — static files are public and don't
 // need cross-origin protection. This also prevents spurious CORS errors when
 // something accesses localhost:3001 directly (e.g. health checks, system monitor).
-app.use('/uploads', express.static(UPLOADS_DIR, {
-  setHeaders: (res) => {
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
-    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
-  },
-}));
+app.use('/uploads', (_req, res) => res.sendStatus(404));
 app.use(express.static(path.join(__dirname, '../dist'), {
   setHeaders: (res, filePath) => {
     const normalizedPath = filePath.replace(/\\/g, '/').toLowerCase();
+    if (/\/assets\/[^/]+-[\w-]{8}\.(js|css)$/.test(normalizedPath)) {
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    }
     if (normalizedPath.endsWith('/robots.txt') || normalizedPath.endsWith('/sitemap.xml')) {
       res.setHeader('Cache-Control', 'public, max-age=3600, must-revalidate');
       res.setHeader('Pragma', 'public');
@@ -651,6 +659,38 @@ app.use(express.static(path.join(__dirname, '../dist'), {
     }
   },
 }));
+
+// Middleware
+// Lock CORS to exact allowed origins (no wildcards)
+const ALLOWED_ORIGINS = [
+  'https://flightpoints.uk',
+  'https://api.flightpoints.uk',
+  ...(process.env.NODE_ENV !== 'production' ? [
+    'http://localhost:5173',
+    'http://127.0.0.1:5173',
+    `http://localhost:${PORT}`,
+    `http://127.0.0.1:${PORT}`,
+  ] : []),
+];
+app.use('/api', cors({
+  origin: (origin, callback) => {
+    // Allow requests with no origin (server-to-server, curl, etc.)
+    if (!origin || ALLOWED_ORIGINS.includes(origin)) {
+      callback(null, true);
+    } else {
+      callback(Object.assign(new Error('Not allowed by CORS'), { statusCode: 403 }));
+    }
+  },
+  credentials: true,
+  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Admin-Safeguard'],
+  exposedHeaders: ['Content-Disposition']
+}));
+app.use(express.json({ limit: '1mb' }));
+app.use('/api', (_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store');
+  next();
+});
 
 app.use('/api/', apiLimiter);
 
@@ -839,39 +879,40 @@ Time: ${new Date().toISOString()}
 }
 
 // Middleware to require authentication
+function isUuid(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value);
+}
+
 async function requireAuth(req: AuthRequest, res: Response, next: NextFunction) {
-  const authHeader = req.headers['authorization'];
-  if (!authHeader) return res.status(401).json({ error: 'Missing Authorization header' });
-  const token = authHeader.split(' ')[1];
-  if (!token) return res.status(401).json({ error: 'Missing token' });
+  const tokenUser: UserJwtPayload | undefined = res.locals.session;
+  if (!tokenUser) return res.status(401).json({ error: 'Invalid or expired token' });
+
   try {
-    const tokenUser = jwt.verify(token, JWT_SECRET) as UserJwtPayload;
-
-    let effectiveRole = tokenUser.role;
-    let effectivePermissions = getEffectivePermissions(tokenUser.role, tokenUser.permissions);
-
-    try {
-      const latest = await query(
-        'SELECT role, permissions FROM app_users WHERE id = $1 LIMIT 1',
-        [tokenUser.id]
-      );
-      if (latest.rows.length > 0) {
-        effectiveRole = latest.rows[0].role || effectiveRole;
-        effectivePermissions = getEffectivePermissions(effectiveRole, latest.rows[0].permissions);
-      }
-    } catch {
-      // If lookup fails, continue with token role/permissions so auth remains available.
+    await ensureAdminAccountSchema();
+    const result = await query(
+      `SELECT u.email, u.name, u.role, u.permissions, u.session_version, c.name AS cadet_name, c.flight
+       FROM app_users u LEFT JOIN cadets c ON c.id = u.cadet_id WHERE u.id = $1`,
+      [tokenUser.id]
+    );
+    const latest = result.rows[0];
+    if (!latest || latest.session_version !== (tokenUser.sessionVersion ?? 0)) {
+      return res.status(401).json({ error: 'Session expired. Sign in again.' });
     }
 
     req.user = {
       ...tokenUser,
-      role: effectiveRole,
-      permissions: effectivePermissions,
+      email: latest.email,
+      name: latest.name,
+      role: latest.role,
+      cadetName: latest.cadet_name,
+      flight: latest.flight,
+      permissions: getEffectivePermissions(latest.role, latest.permissions),
     };
-    next();
-  } catch (err) {
-    return res.status(401).json({ error: 'Invalid or expired token' });
+  } catch (error) {
+    console.error('Could not verify account access', error);
+    return res.status(503).json({ error: 'Could not verify account access' });
   }
+  next();
 }
 
 // Middleware to require specific roles
@@ -896,10 +937,30 @@ function hasTabPermission(user: UserJwtPayload | undefined, tab: PermissionTabKe
   return effective.tabs[tab] === true;
 }
 
+function requireAnyTab(...tabs: PermissionTabKey[]) {
+  return (req: AuthRequest, res: Response, next: NextFunction) => {
+    if (!tabs.some(tab => hasTabPermission(req.user, tab))) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
+    next();
+  };
+}
+
+function canReadRoster(user: UserJwtPayload | undefined) {
+  const rosterTabs: PermissionTabKey[] = ['points', 'attendance', 'cadets', 'reports', 'signups', 'admin'];
+  return rosterTabs.some(tab => hasTabPermission(user, tab)) ||
+    (user?.role === 'snco' && hasTabPermission(user, 'rewards'));
+}
+
+function canReadAllAttendance(user: UserJwtPayload | undefined) {
+  return hasTabPermission(user, 'attendance') || hasTabPermission(user, 'reports') ||
+    hasActionPermission(user, 'editAttendance') || hasActionPermission(user, 'deleteAttendanceSessions');
+}
+
 // POST /api/auth/login
-app.post('/api/auth/login', authLimiter, async (req: Request, res: Response) => {
-  const { email, password } = req.body as LoginRequestBody;
-  if (!email || !password) {
+app.post('/api/auth/login', limitFailedLogins, authLimiter, async (req: Request, res: Response) => {
+  const { email, password } = (req.body || {}) as LoginRequestBody;
+  if (typeof email !== 'string' || !email || email.length > 320 || typeof password !== 'string' || !password) {
     return res.status(400).json({ error: 'Email and password required' });
   }
 
@@ -915,7 +976,8 @@ app.post('/api/auth/login', authLimiter, async (req: Request, res: Response) => 
   }
 
   try {
-    const result = await query('SELECT id, email, name, role, password_hash, permissions FROM app_users WHERE email = $1', [email]);
+    await ensureAdminAccountSchema();
+    const result = await query('SELECT u.id, u.email, u.name, u.role, u.password_hash, u.permissions, u.session_version, c.id AS cadet_id, c.name AS cadet_name, c.flight FROM app_users u LEFT JOIN cadets c ON c.id = u.cadet_id WHERE u.email = $1', [email]);
     if (result.rows.length === 0) {
       const failResult = recordLoginFailure(lockoutKey);
       if (failResult.locked) {
@@ -950,24 +1012,6 @@ app.post('/api/auth/login', authLimiter, async (req: Request, res: Response) => 
     // Successful login — clear failure record
     clearLoginFailures(lockoutKey);
 
-    // Look up linked cadet to get flight info
-    let cadetId: string | null = null;
-    let userFlight: string | null = null;
-    try {
-      const cadetResult = await query(
-        `SELECT c.id, c.flight FROM cadets c
-         INNER JOIN app_users u ON u.cadet_id = c.id
-         WHERE u.id = $1`,
-        [user.id]
-      );
-      if (cadetResult.rows.length > 0) {
-        cadetId = cadetResult.rows[0].id;
-        userFlight = cadetResult.rows[0].flight;
-      }
-    } catch (e) {
-      // cadet_id column may not exist yet — skip
-    }
-
     const effectivePermissions = getEffectivePermissions(user.role, user.permissions);
 
     // Create JWT
@@ -976,10 +1020,11 @@ app.post('/api/auth/login', authLimiter, async (req: Request, res: Response) => 
       email: user.email,
       name: user.name,
       role: user.role,
+      sessionVersion: user.session_version,
       permissions: effectivePermissions,
-      cadetId: cadetId || undefined,
-      cadetName: cadetId ? user.name : undefined,
-      flight: userFlight || undefined,
+      cadetId: user.cadet_id || undefined,
+      cadetName: user.cadet_name || undefined,
+      flight: user.flight || undefined,
     }, JWT_SECRET, { expiresIn: '7d' });
     return res.json({ token });
   } catch (err) {
@@ -1029,13 +1074,13 @@ function generatePassword(): string {
   const shortWords = PASSWORD_WORDS.filter((w) => w.length <= 5);
   const sourceWords = shortWords.length >= 2 ? shortWords : PASSWORD_WORDS;
 
-  const w1 = sourceWords[Math.floor(Math.random() * sourceWords.length)];
-  let w2 = sourceWords[Math.floor(Math.random() * sourceWords.length)];
+  const w1 = sourceWords[crypto.randomInt(sourceWords.length)];
+  let w2 = sourceWords[crypto.randomInt(sourceWords.length)];
   // Avoid same word twice
   while (w2 === w1) {
-    w2 = sourceWords[Math.floor(Math.random() * sourceWords.length)];
+    w2 = sourceWords[crypto.randomInt(sourceWords.length)];
   }
-  const num = Math.floor(Math.random() * 90) + 10; // 10-99
+  const num = crypto.randomInt(10, 100); // 10-99
   return `${w1}${w2}${num}`;
 }
 
@@ -1092,6 +1137,7 @@ async function ensureAdminAccountSchema() {
       await query('ALTER TABLE app_users ADD COLUMN IF NOT EXISTS created_by TEXT');
       await query('ALTER TABLE app_users ADD COLUMN IF NOT EXISTS cadet_id UUID REFERENCES cadets(id) ON DELETE SET NULL');
       await query('ALTER TABLE app_users ADD COLUMN IF NOT EXISTS permissions JSONB');
+      await query('ALTER TABLE app_users ADD COLUMN IF NOT EXISTS session_version INTEGER NOT NULL DEFAULT 0');
       await query('CREATE INDEX IF NOT EXISTS idx_app_users_cadet_id ON app_users (cadet_id)');
     })().catch((error) => {
       adminSchemaInitPromise = null;
@@ -1164,7 +1210,14 @@ app.put('/api/auth/users/:id', requireAuth, requireAdminSafeguard, async (req: A
     return res.status(403).json({ error: 'Forbidden' });
   }
   try {
+    if (!isUuid(req.params.id)) return res.status(400).json({ error: 'Invalid account ID' });
     const { role, name, username, permissions } = req.body || {};
+    if (role !== undefined && (typeof role !== 'string' || !Object.hasOwn(ROLE_PERMISSION_DEFAULTS, role.toLowerCase()))) {
+      return res.status(400).json({ error: 'Invalid account role' });
+    }
+    if (name !== undefined && (typeof name !== 'string' || !name.trim() || name.length > 150)) {
+      return res.status(400).json({ error: 'Invalid account name' });
+    }
     const updates: string[] = [];
     const params: any[] = [];
 
@@ -1173,7 +1226,7 @@ app.put('/api/auth/users/:id', requireAuth, requireAdminSafeguard, async (req: A
       updates.push(`role = $${params.length}`);
     }
     if (name !== undefined) {
-      params.push(String(name));
+      params.push(name.trim());
       updates.push(`name = $${params.length}`);
     }
     if (username !== undefined) {
@@ -1296,7 +1349,7 @@ app.put('/api/role-defaults/:role', requireAuth, requireAdminSafeguard, async (r
 });
 
 // Admin: create account for a cadet
-app.post('/api/admin/create-account', requireAuth, async (req: AuthRequest, res: Response) => {
+app.post('/api/admin/create-account', requireAuth, requireAdminSafeguard, async (req: AuthRequest, res: Response) => {
   if (!hasSignupAdminRole(req.user)) {
     return res.status(403).json({ error: 'Forbidden' });
   }
@@ -1399,7 +1452,7 @@ app.post('/api/admin/reset-account-password', requireAuth, requireAdminSafeguard
     const password = generatePassword();
     const passwordHash = await bcrypt.hash(password, 10);
 
-    await query('UPDATE app_users SET password_hash = $1 WHERE id = $2', [passwordHash, userId]);
+    await query('UPDATE app_users SET password_hash = $1, session_version = session_version + 1 WHERE id = $2', [passwordHash, userId]);
 
     const username = user.email.includes('@') ? user.email.split('@')[0] : user.email;
     return res.json({ username, password, name: user.name });
@@ -1494,7 +1547,8 @@ const typeAliases: Record<string, DataType> = {
 };
 
 function normalizeType(type: string): DataType | null {
-  return typeAliases[type.toLowerCase()] || null;
+  const key = type.toLowerCase();
+  return Object.hasOwn(typeAliases, key) ? typeAliases[key] : null;
 }
 
 function mapToDb(type: DataType, body: Record<string, any>) {
@@ -1519,7 +1573,7 @@ function mapToClient(type: DataType, row: Record<string, any>) {
 
   const mapped: Record<string, any> = {};
   for (const [key, value] of Object.entries(row)) {
-    mapped[reverse[key] || key] = value;
+    mapped[reverse[key] || key] = type === 'points' && key === 'points' && value != null ? Number(value) : value;
   }
   return mapped;
 }
@@ -1710,7 +1764,7 @@ app.post('/api/admin/verify-pin', pinLimiter, requireAuth, async (req: AuthReque
       : false;
 
     if (!backupValid && !totpValid) {
-      return res.status(401).json({ error: 'Incorrect authenticator or backup code' });
+      return res.status(403).json({ error: 'Incorrect authenticator or backup code' });
     }
 
     const method: 'totp' | 'backup' = totpValid ? 'totp' : 'backup';
@@ -1850,8 +1904,9 @@ app.post('/api/admin/reset-pin', requireAuth, requireRole(['admin']), async (req
 // ========== TICKETS ENDPOINTS ==========
 
 // GET /api/tickets/count - Get count of open tickets (those needing action)
-app.get('/api/tickets/count', async (req: Request, res: Response) => {
+app.get('/api/tickets/count', requireAuth, requireAnyTab('tickets'), async (req: Request, res: Response) => {
   try {
+    await ensureTicketsSchema();
     const result = await query(`SELECT COUNT(*)::int AS count FROM tickets WHERE status = 'open'`).catch(() => ({ rows: [{ count: 0 }] }));
     res.json({ count: Number(result.rows[0]?.count || 0) });
   } catch (error) {
@@ -1861,8 +1916,9 @@ app.get('/api/tickets/count', async (req: Request, res: Response) => {
 });
 
 // GET /api/integrity-check/count - Get count of integrity issues (failures and warnings)
-app.get('/api/integrity-check/count', async (req: Request, res: Response) => {
+app.get('/api/integrity-check/count', requireAuth, requireAnyTab('integrity'), async (req: Request, res: Response) => {
   try {
+    await ensureRewardsSchema();
     const checks: Array<{ name: string; category: string; status: string; message: string; details?: string }> = [];
     const add = (category: string, name: string, status: 'pass' | 'warning' | 'fail', message: string, details?: string) => {
       checks.push({ category, name, status, message, ...(details ? { details } : {}) });
@@ -1960,8 +2016,9 @@ app.delete('/api/rewards/potential-list/:id', requireAuth, async (req: AuthReque
 });
 
 // GET /api/rewards/active-count - Get count of active (unclaimed) rewards
-app.get('/api/rewards/active-count', async (req: Request, res: Response) => {
+app.get('/api/rewards/active-count', requireAuth, requireAnyTab('rewards'), async (req: Request, res: Response) => {
   try {
+    await ensureRewardsSchema();
     await ensureRewardsSchema();
     const now = new Date().toISOString();
     const result = await query(
@@ -2016,16 +2073,16 @@ app.get('/api/health', async (req, res) => {
     const dbResult = await query('SELECT 1 AS alive');
     checks.db = { ok: dbResult.rows.length > 0, detail: 'PostgreSQL reachable' };
   } catch (err: any) {
-    checks.db = { ok: false, detail: err?.message || 'DB unreachable' };
+    checks.db = { ok: false, detail: 'Database unreachable' };
   }
 
   try {
-    const testFile = path.join(DATA_DIR, '.health-check-' + Date.now());
+    const testFile = path.join(DATA_DIR, '.health-check-' + crypto.randomUUID());
     fs.writeFileSync(testFile, 'ok');
     fs.unlinkSync(testFile);
     checks.disk = { ok: true, detail: 'Data directory writable' };
   } catch (err: any) {
-    checks.disk = { ok: false, detail: err?.message || 'Disk write failed' };
+    checks.disk = { ok: false, detail: 'Data directory is not writable' };
   }
 
   checks.uptime = { ok: true, detail: `${Math.floor(process.uptime())}s` };
@@ -2222,12 +2279,22 @@ app.get('/api/data/:type', requireAuth, async (req: AuthRequest, res) => {
       await ensureRewardsSchema();
     }
 
+    if (normalized === 'points' && !hasTabPermission(req.user, 'points') && !hasTabPermission(req.user, 'reports')) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
+    if (normalized === 'cadets' && !canReadRoster(req.user)) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
+    if (normalized === 'attendanceBulks' && !canReadAllAttendance(req.user)) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
+
     const { table, orderBy } = typeConfig[normalized];
 
     // Cadets can only see their own attendance records
-    if (normalized === 'attendance' && req.user?.role === 'cadet' && req.user?.name) {
+    if (normalized === 'attendance' && !canReadAllAttendance(req.user)) {
       const sql = `SELECT * FROM ${table} WHERE LOWER(cadet_name) = LOWER($1)${orderBy ? ` ORDER BY ${orderBy}` : ''}`;
-      const result = await query(sql, [req.user.name]);
+      const result = await query(sql, [req.user?.cadetName || req.user?.name]);
       return res.json(mapRowsToClient(normalized, result.rows));
     }
 
@@ -2246,8 +2313,23 @@ app.get('/api/data/:type/:id', requireAuth, async (req: AuthRequest, res) => {
       return res.status(400).json({ error: 'Unsupported data type' });
     }
 
+    if (normalized === 'points' && !hasTabPermission(req.user, 'points') && !hasTabPermission(req.user, 'reports')) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
+    if (normalized === 'cadets' && !canReadRoster(req.user)) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
+    if (normalized === 'attendanceBulks' && !canReadAllAttendance(req.user)) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
+
     const { table } = typeConfig[normalized];
-    const result = await query(`SELECT * FROM ${table} WHERE id = $1`, [req.params.id]);
+    if (!isUuid(req.params.id)) return res.status(400).json({ error: 'Invalid record ID' });
+    const ownAttendance = normalized === 'attendance' && !canReadAllAttendance(req.user);
+    const result = await query(
+      `SELECT * FROM ${table} WHERE id = $1${ownAttendance ? ' AND LOWER(cadet_name) = LOWER($2)' : ''}`,
+      ownAttendance ? [req.params.id, req.user?.cadetName || req.user?.name] : [req.params.id]
+    );
 
     if (result.rows.length === 0) {
       return res.status(404).json({ error: 'Item not found' });
@@ -2259,41 +2341,21 @@ app.get('/api/data/:type/:id', requireAuth, async (req: AuthRequest, res) => {
     res.status(500).json({ error: 'Failed to fetch item' });
   }
 });
-app.post('/api/data/:type', requireAuth, async (req: AuthRequest, res) => {
+app.post('/api/data/:type', requireAuth, (req, res, next) => normalizeType(req.params.type) === 'points' ? pointsLimiter(req, res, next) : next(), async (req: AuthRequest, res) => {
   try {
     const normalized = normalizeType(req.params.type);
     if (!normalized) {
       return res.status(400).json({ error: 'Unsupported data type' });
     }
 
-    if (normalized === 'points') {
-      if (!hasActionPermission(req.user, 'givePoints')) {
-        return res.status(403).json({ error: 'You do not have permission to create points' });
-      }
-    } else if (normalized === 'attendance') {
-      if (!hasActionPermission(req.user, 'markAttendance')) {
-        return res.status(403).json({ error: 'You do not have permission to create attendance' });
-      }
-    } else if (!hasActionPermission(req.user, 'manageCadets')) {
-      return res.status(403).json({ error: 'You do not have permission to create this record type' });
+    if (normalized === 'attendance' || normalized === 'attendanceBulks') {
+      return res.status(405).json({ error: 'Create attendance using the register endpoint' });
     }
-
-    // Block giving points to NCOs via the generic endpoint too
-    if (normalized === 'points') {
-      const cadetName = req.body?.cadetName || req.body?.cadet_name;
-      if (cadetName) {
-        const ncoCheck = await query(
-          'SELECT is_nco, flight FROM cadets WHERE LOWER(name) = LOWER($1) LIMIT 1',
-          [cadetName]
-        );
-        if (ncoCheck.rows.length > 0 && ncoCheck.rows[0].is_nco === true) {
-          return res.status(403).json({ error: `${cadetName} is an NCO and cannot receive points` });
-        }
-        if (ncoCheck.rows.length > 0 && ncoCheck.rows[0].flight === 'hq') {
-          return res.status(403).json({ error: `${cadetName} is Staff/HQ and cannot receive points` });
-        }
-      }
+    if (normalized === 'points') return awardPoints(req, res);
+    if (!hasActionPermission(req.user, 'manageCadets')) {
+      return res.status(403).json({ error: 'Forbidden' });
     }
+    if (normalized === 'rewards') await ensureRewardsSchema();
 
     const { table } = typeConfig[normalized];
     const data = mapToDb(normalized, req.body || {});
@@ -2323,13 +2385,12 @@ app.put('/api/data/:type/:id', requireAuth, async (req: AuthRequest, res) => {
       return res.status(400).json({ error: 'Unsupported data type' });
     }
 
+    if (normalized === 'attendance' || normalized === 'attendanceBulks') {
+      return res.status(405).json({ error: 'Edit attendance using the register endpoint' });
+    }
     if (normalized === 'points') {
       if (!hasActionPermission(req.user, 'editPoints')) {
         return res.status(403).json({ error: 'You do not have permission to edit points' });
-      }
-    } else if (normalized === 'attendance') {
-      if (!hasActionPermission(req.user, 'editAttendance')) {
-        return res.status(403).json({ error: 'You do not have permission to edit attendance' });
       }
     } else if (!hasActionPermission(req.user, 'manageCadets')) {
       return res.status(403).json({ error: 'You do not have permission to edit this record type' });
@@ -2354,7 +2415,23 @@ app.put('/api/data/:type/:id', requireAuth, async (req: AuthRequest, res) => {
 
     // Capture before state for revision history
     const beforeResult = await query(`SELECT * FROM ${table} WHERE id = $1`, [req.params.id]);
-    const beforeData = beforeResult.rows.length > 0 ? beforeResult.rows[0] : null;
+    const beforeData = beforeResult.rows[0];
+    if (!beforeData) return res.status(404).json({ error: 'Item not found' });
+
+    if (normalized === 'points') {
+      if (data.type !== undefined && !['general', 'good', 'bad', beforeData.type].includes(data.type)) {
+        return res.status(400).json({ error: 'Invalid point category' });
+      }
+      if (['attendance', 'ticket'].includes(beforeData.type) && data.type !== undefined && data.type !== beforeData.type) {
+        return res.status(400).json({ error: 'Automatic point records must keep their original category' });
+      }
+      if (data.points !== undefined) {
+        if (typeof data.points !== 'number' || !Number.isFinite(data.points) || !Number.isInteger(data.points * 2)) {
+          return res.status(400).json({ error: 'Enter a valid value in increments of 0.5' });
+        }
+        await ensureDecimalPoints();
+      }
+    }
 
     const updates = columns.map((col, idx) => `${col} = $${idx + 1}`);
     const params = columns.map(col => data[col]);
@@ -2387,13 +2464,13 @@ app.delete('/api/data/:type/:id', requireAuth, async (req: AuthRequest, res) => 
       return res.status(400).json({ error: 'Unsupported data type' });
     }
 
+    if (normalized === 'attendance' || normalized === 'attendanceBulks') {
+      return res.status(405).json({ error: 'Manage attendance using the register endpoints' });
+    }
+
     if (normalized === 'points') {
       if (!hasActionPermission(req.user, 'deletePoints')) {
         return res.status(403).json({ error: 'You do not have permission to delete points' });
-      }
-    } else if (normalized === 'attendance') {
-      if (!hasActionPermission(req.user, 'deleteAttendanceSessions')) {
-        return res.status(403).json({ error: 'You do not have permission to delete attendance' });
       }
     } else if (!hasActionPermission(req.user, 'manageCadets')) {
       return res.status(403).json({ error: 'You do not have permission to delete this record type' });
@@ -2424,88 +2501,63 @@ app.delete('/api/data/:type/:id', requireAuth, async (req: AuthRequest, res) => 
 });
 
 // ========== DEDICATED POINTS ENDPOINT (allows pointgiver/staff/snco) ==========
-app.post('/api/points', pointsLimiter, requireAuth, async (req: AuthRequest, res: Response) => {
-  if (!hasActionPermission(req.user, 'givePoints')) {
-    return res.status(403).json({ error: 'You do not have permission to give points' });
-  }
-  const userRole = (req.user?.role || '').toLowerCase();
+let pointsSchemaPromise: Promise<void> | undefined;
+function ensureDecimalPoints() {
+  pointsSchemaPromise ??= inTransaction(async db => {
+    await db.query('SELECT pg_advisory_xact_lock(4051, 2)');
+    const column = await db.query(
+      "SELECT data_type FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'points' AND column_name = 'points'"
+    );
+    if (['smallint', 'integer', 'bigint'].includes(column.rows[0]?.data_type)) {
+      await db.query('ALTER TABLE points ALTER COLUMN points TYPE NUMERIC USING points::numeric');
+    }
+  }).catch(error => {
+    pointsSchemaPromise = undefined;
+    throw error;
+  });
+  return pointsSchemaPromise;
+}
+
+async function awardPoints(req: AuthRequest, res: Response) {
+  const user = req.user!;
+  if (!hasActionPermission(user, 'givePoints')) return res.status(403).json({ error: 'Forbidden' });
 
   try {
-    const { cadetName, flight, points: pointsValue, reason, type, date, givenBy } = req.body || {};
-    if (!cadetName || pointsValue === undefined || !reason) {
-      return res.status(400).json({ error: 'cadetName, points, and reason are required' });
+    const { cadetName, points: pointsValue, reason, type = 'general', date } = req.body || {};
+    const numericPoints = typeof pointsValue === 'number' || typeof pointsValue === 'string' && pointsValue.trim()
+      ? Number(pointsValue) : NaN;
+    const awardedAt = date === undefined ? new Date() : new Date(date);
+    if (typeof cadetName !== 'string' || !cadetName.trim() || typeof reason !== 'string' || !reason.trim() ||
+        !['general', 'good', 'bad'].includes(type) || !Number.isFinite(awardedAt.getTime()) ||
+        !Number.isFinite(numericPoints) || !Number.isInteger(numericPoints * 2) || numericPoints === 0) {
+      return res.status(400).json({ error: 'Enter a cadet, reason, date and points in increments of 0.5' });
+    }
+    const limit = checkPointsLimit(user, numericPoints);
+    if (!limit.allowed) return res.status(429).json({ error: limit.message });
+    const matching = await query('SELECT name, flight, is_nco FROM cadets WHERE LOWER(name) = LOWER($1) LIMIT 2', [cadetName.trim()]);
+    if (matching.rows.length !== 1) return res.status(400).json({ error: 'Select a unique cadet from the roster' });
+    const cadet = matching.rows[0];
+    if (cadet.is_nco || cadet.flight.toLowerCase() === 'hq') {
+      return res.status(403).json({ error: 'NCO and HQ cadets cannot receive points' });
+    }
+    if (user.role === 'pointgiver' && (!user.flight || user.flight !== cadet.flight)) {
+      return res.status(403).json({ error: 'You can only give points within your linked flight' });
     }
 
-    const numericPoints = parseFloat(pointsValue);
-
-    // Check points limit
-    const pointsLimitCheck = checkPointsLimit(req.user!, numericPoints);
-    if (!pointsLimitCheck.allowed) {
-      // Notify admin
-      await notifyAdminOfLimitReached(req.user!, 'points', `${req.user?.name} tried to give ${pointsValue} points but exceeded per-entry limit`);
-      return res.status(429).json({ error: pointsLimitCheck.message });
-    }
-
-    // Block giving points to NCOs
-    const ncoCheck = await query(
-      'SELECT is_nco, flight FROM cadets WHERE LOWER(name) = LOWER($1) LIMIT 1',
-      [cadetName]
-    );
-    if (ncoCheck.rows.length > 0 && ncoCheck.rows[0].is_nco === true) {
-      return res.status(403).json({ error: `${cadetName} is an NCO and cannot receive points` });
-    }
-    if (ncoCheck.rows.length > 0 && ncoCheck.rows[0].flight === 'hq') {
-      return res.status(403).json({ error: `${cadetName} is Staff/HQ and cannot receive points` });
-    }
-
-    // For pointgivers, enforce flight restriction
-    if (userRole === 'pointgiver') {
-      // Look up the user's flight via their cadet_id
-      let userFlight: string | null = null;
-      try {
-        const cadetResult = await query(
-          `SELECT c.flight FROM cadets c
-           INNER JOIN app_users u ON u.cadet_id = c.id
-           WHERE u.id = $1`,
-          [req.user!.id]
-        );
-        if (cadetResult.rows.length > 0) {
-          userFlight = cadetResult.rows[0].flight;
-        }
-      } catch (e) {
-        // If cadet_id column doesn't exist yet, skip restriction
-      }
-
-      if (userFlight) {
-        // Look up the target cadet's flight
-        const targetResult = await query(
-          'SELECT flight FROM cadets WHERE LOWER(name) = LOWER($1) LIMIT 1',
-          [cadetName]
-        );
-        if (targetResult.rows.length > 0) {
-          const targetFlight = targetResult.rows[0].flight;
-          if (targetFlight !== userFlight) {
-            return res.status(403).json({
-              error: `You can only give points to cadets in your flight (${userFlight})`,
-            });
-          }
-        }
-      }
-    }
-
+    await ensureDecimalPoints();
     const id = crypto.randomUUID();
     const result = await query(
       `INSERT INTO points (id, cadet_name, date, flight, reason, points, type, given_by)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
       [
         id,
-        cadetName,
-        date || new Date().toISOString(),
-        flight || '',
-        reason,
+        cadet.name,
+        awardedAt,
+        cadet.flight,
+        reason.trim(),
         numericPoints,
-        type || 'general',
-        givenBy || req.user?.name || 'unknown',
+        type,
+        user.name,
       ]
     );
 
@@ -2519,7 +2571,7 @@ app.post('/api/points', pointsLimiter, requireAuth, async (req: AuthRequest, res
       date: row.date,
       flight: row.flight,
       reason: row.reason,
-      points: row.points,
+      points: Number(row.points),
       type: row.type,
       givenBy: row.given_by,
     });
@@ -2527,10 +2579,12 @@ app.post('/api/points', pointsLimiter, requireAuth, async (req: AuthRequest, res
     console.error('Error in POST /api/points:', error);
     res.status(500).json({ error: 'Failed to create point' });
   }
-});
+}
+
+app.post('/api/points', requireAuth, pointsLimiter, awardPoints);
 
 // Presentation stats — extra data for competitive slides
-app.get('/api/presentation-stats', async (req, res) => {
+app.get('/api/presentation-stats', requireAuth, requireAnyTab('presentation'), async (req, res) => {
   try {
     // 1) Rising Stars — top gainers this week (last 7 days)
     const risingResult = await query(
@@ -2669,71 +2723,83 @@ app.get('/api/presentation-stats', async (req, res) => {
 });
 
 // Leaderboards
-app.get('/api/leaderboards', async (req, res) => {
+// Group both competitions in one pass. Flight totals use the flight recorded
+// on each award even if the cadet has since changed flights.
+async function readLeaderboard(start: string, end: string) {
+  const filters = [];
+  const values: string[] = [];
+  if (start) filters.push(`date >= $${values.push(start)}::date`);
+  if (end) filters.push(`date < ($${values.push(end)}::date + 1)`);
+  const where = filters.length ? filters.join(' AND ') : 'TRUE';
+  const totals = await query(
+    `WITH scores AS (
+       SELECT GROUPING(cadet_name) AS by_flight, cadet_name AS name, MAX(flight) AS recorded_flight,
+              COALESCE(SUM(points) FILTER (WHERE type IS DISTINCT FROM 'attendance'), 0) AS awards,
+              COALESCE(SUM(points) FILTER (WHERE type = 'attendance'), 0) AS attendance,
+              COALESCE(SUM(points), 0) AS total
+       FROM points WHERE ${where}
+       GROUP BY GROUPING SETS ((cadet_name), (flight))
+     )
+     SELECT scores.*, COALESCE(c.flight, recorded_flight) AS flight
+     FROM scores LEFT JOIN (
+       SELECT DISTINCT ON (LOWER(TRIM(name))) LOWER(TRIM(name)) AS key, flight
+       FROM cadets ORDER BY LOWER(TRIM(name)), id
+     ) c ON c.key = LOWER(TRIM(scores.name))
+     ORDER BY total DESC, scores.name, recorded_flight`, values
+  );
+  const recentResult = await query(
+    `SELECT * FROM points WHERE ${where} AND type IS DISTINCT FROM 'attendance'
+     ORDER BY date DESC NULLS LAST, id LIMIT 20`, values
+  );
+  const recentPoints = mapRowsToClient('points', recentResult.rows);
+  const detailedLeaderboard = totals.rows.filter(r => !r.by_flight).map(r => ({
+    name: r.name, flight: r.flight || '', flightPoints: Number(r.awards),
+    attendancePoints: Number(r.attendance), totalPoints: Number(r.total),
+  }));
+  const cadetLeaderboard = detailedLeaderboard.map(r => ({ name: r.name, points: r.totalPoints }));
+  const flightLeaderboard = totals.rows.filter(r => r.by_flight).map(r => ({
+    flight: r.flight, points: Number(r.total), flightPoints: Number(r.awards), attendancePoints: Number(r.attendance),
+  }));
+
+  const maxCadetPts = cadetLeaderboard.length ? cadetLeaderboard[0].points : null;
+  const maxFlightPts = flightLeaderboard.length ? flightLeaderboard[0].points : null;
+  const winnersCadets = maxCadetPts !== null ? cadetLeaderboard.filter(e => e.points === maxCadetPts) : [];
+  const winnersFlights = maxFlightPts !== null ? flightLeaderboard.filter(e => e.points === maxFlightPts) : [];
+
+  return {
+    cadetLeaderboard,
+    flightLeaderboard,
+    recentPoints,
+    detailedLeaderboard,
+    winningCadet: cadetLeaderboard[0] || null,
+    winningFlight: flightLeaderboard[0] || null,
+    winnersCadets,
+    winnersFlights,
+  };
+}
+
+// Share only work currently in progress. A refresh after a write reads fresh data.
+const pendingLeaderboards = new Map<string, ReturnType<typeof readLeaderboard>>();
+function validBoardDate(value: unknown): value is string {
+  if (value === '') return true;
+  if (typeof value !== 'string' || !/^[1-9]\d{3}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) && date.toISOString().startsWith(value);
+}
+
+app.get('/api/leaderboards', requireAuth, requireAnyTab('leaderboards', 'presentation'), async (req, res) => {
+  const { start = '', end = '' } = req.query;
+  if (!validBoardDate(start) || !validBoardDate(end) || (end && start > end)) {
+    return res.status(400).json({ error: 'Choose valid dates in chronological order.' });
+  }
   try {
-    const cadetResult = await query(
-      `SELECT cadet_name AS name, COALESCE(SUM(points), 0) AS points
-       FROM points
-       GROUP BY cadet_name
-       ORDER BY points DESC`
-    );
-
-    const flightResult = await query(
-      `SELECT flight, COALESCE(SUM(points), 0) AS points
-       FROM points
-       GROUP BY flight
-       ORDER BY points DESC`
-    );
-
-    const recentResult = await query(
-      `SELECT * FROM points
-       WHERE type IS NULL OR type <> 'attendance'
-       ORDER BY date DESC NULLS LAST
-       LIMIT 20`
-    );
-
-    // Detailed per-cadet breakdown: flight points vs attendance points
-    const detailedResult = await query(
-      `SELECT
-         cadet_name AS name,
-         COALESCE(
-           (SELECT c.flight FROM cadets c WHERE LOWER(TRIM(c.name)) = LOWER(TRIM(points.cadet_name)) LIMIT 1),
-           MAX(flight)
-         ) AS flight,
-         COALESCE(SUM(CASE WHEN type IS NULL OR type <> 'attendance' THEN points ELSE 0 END), 0) AS flight_points,
-         COALESCE(SUM(CASE WHEN type = 'attendance' THEN points ELSE 0 END), 0) AS attendance_points,
-         COALESCE(SUM(points), 0) AS total_points
-       FROM points
-       GROUP BY cadet_name
-       ORDER BY total_points DESC`
-    );
-
-    const cadetLeaderboard = cadetResult.rows.map(r => ({ name: r.name, points: Number(r.points) }));
-    const flightLeaderboard = flightResult.rows.map(r => ({ flight: r.flight, points: Number(r.points) }));
-    const recentPoints = mapRowsToClient('points', recentResult.rows);
-    const detailedLeaderboard = detailedResult.rows.map(r => ({
-      name: r.name,
-      flight: r.flight || '',
-      flightPoints: Number(r.flight_points),
-      attendancePoints: Number(r.attendance_points),
-      totalPoints: Number(r.total_points),
-    }));
-
-    const maxCadetPts = cadetLeaderboard.length ? cadetLeaderboard[0].points : null;
-    const maxFlightPts = flightLeaderboard.length ? flightLeaderboard[0].points : null;
-    const winnersCadets = maxCadetPts !== null ? cadetLeaderboard.filter(e => e.points === maxCadetPts) : [];
-    const winnersFlights = maxFlightPts !== null ? flightLeaderboard.filter(e => e.points === maxFlightPts) : [];
-
-    res.json({
-      cadetLeaderboard,
-      flightLeaderboard,
-      recentPoints,
-      detailedLeaderboard,
-      winningCadet: cadetLeaderboard[0] || null,
-      winningFlight: flightLeaderboard[0] || null,
-      winnersCadets,
-      winnersFlights,
-    });
+    const key = start + '/' + end;
+    let result = pendingLeaderboards.get(key);
+    if (!result) {
+      result = readLeaderboard(start, end).finally(() => pendingLeaderboards.delete(key));
+      pendingLeaderboards.set(key, result);
+    }
+    res.json(await result);
   } catch (error) {
     console.error('Error in GET /api/leaderboards:', error);
     res.status(500).json({ error: 'Failed to fetch leaderboards' });
@@ -2743,7 +2809,8 @@ app.get('/api/leaderboards', async (req, res) => {
 // ========== ATTENDANCE BULK ENDPOINTS ==========
 
 // GET /api/attendance/bulks — list recent bulk sessions
-app.get('/api/attendance/bulks', requireAuth, async (req, res) => {
+app.get('/api/attendance/bulks', requireAuth, async (req: AuthRequest, res) => {
+  if (!canReadAllAttendance(req.user)) return res.status(403).json({ error: 'Forbidden' });
   try {
     const result = await query('SELECT * FROM attendance_bulks ORDER BY created_at DESC LIMIT 30');
     res.json(result.rows.map(row => ({
@@ -2762,7 +2829,8 @@ app.get('/api/attendance/bulks', requireAuth, async (req, res) => {
 });
 
 // GET /api/attendance/bulk/:id/records — list records for a bulk session
-app.get('/api/attendance/bulk/:id/records', requireAuth, async (req, res) => {
+app.get('/api/attendance/bulk/:id/records', requireAuth, async (req: AuthRequest, res) => {
+  if (!canReadAllAttendance(req.user)) return res.status(403).json({ error: 'Forbidden' });
   try {
     const { id } = req.params;
     const result = await query(
@@ -2789,263 +2857,169 @@ app.get('/api/attendance/bulk/:id/records', requireAuth, async (req, res) => {
 });
 
 // PUT /api/attendance/:id/status — update a saved attendance status and sync attendance points
+type AttendanceDb = Parameters<Parameters<typeof inTransaction>[0]>[0];
+
+function attendanceTransaction<T>(work: (db: AttendanceDb) => Promise<T>) {
+  return inTransaction(async db => {
+    // Serialise register changes so two requests cannot award points for the same cadet and day.
+    await db.query('SELECT pg_advisory_xact_lock(4051, 1)');
+    return work(db);
+  });
+}
+
+// Use the same eligibility and duplicate checks for a whole register and a single edit.
+// Call only under attendanceTransaction's lock.
+async function awardAttendance(db: AttendanceDb, names: string[], date: Date, awardBy: string) {
+  if (!names.length) return 0;
+  const award = await db.query(
+    `WITH present AS (
+       SELECT DISTINCT ON (LOWER(a.cadet_name)) a.cadet_name, a.flight
+       FROM attendance a
+       WHERE a.status = 'present' AND a.date::date = $2::date
+         AND LOWER(a.cadet_name) IN (SELECT LOWER(n) FROM unnest($1::text[]) AS n)
+       ORDER BY LOWER(a.cadet_name), a.created_at DESC, a.id
+     )
+     INSERT INTO points (cadet_name, date, flight, reason, points, type, given_by)
+     SELECT p.cadet_name, $2::timestamp, p.flight, 'Attendance', $3, 'attendance', $4
+     FROM present p
+     WHERE EXISTS (
+       SELECT 1 FROM cadets c WHERE LOWER(c.name) = LOWER(p.cadet_name)
+         AND NOT COALESCE(c.is_nco, false) AND LOWER(c.flight) <> 'hq'
+     ) AND NOT EXISTS (
+       SELECT 1 FROM points pts WHERE LOWER(pts.cadet_name) = LOWER(p.cadet_name)
+         AND pts.date::date = $2::date AND pts.type = 'attendance'
+     )`,
+    [names, date, ATTENDANCE_POINTS, awardBy]
+  );
+  return award.rowCount || 0;
+}
+
+async function syncAttendancePoints(db: AttendanceDb, name: string, date: Date, awardBy: string) {
+  await db.query(
+    `DELETE FROM points WHERE LOWER(cadet_name) = LOWER($1) AND date::date = $2::date AND type = 'attendance'
+       AND NOT EXISTS (
+         SELECT 1 FROM attendance WHERE LOWER(cadet_name) = LOWER($1) AND date::date = $2::date AND status = 'present'
+       )`,
+    [name, date]
+  );
+  await awardAttendance(db, [name], date, awardBy);
+}
+
 app.put('/api/attendance/:id/status', requireAuth, async (req: AuthRequest, res) => {
-  try {
-    if (!hasActionPermission(req.user, 'editAttendance')) {
-      return res.status(403).json({ error: 'You do not have permission to edit attendance' });
-    }
-
-    const { id } = req.params;
-    const status = String(req.body?.status || '').toLowerCase();
-
-    if (status !== 'present' && status !== 'absent') {
-      return res.status(400).json({ error: 'status must be present or absent' });
-    }
-
-    const existingResult = await query(
-      `SELECT id, cadet_name, date, flight, status, bulk_id
-       FROM attendance
-       WHERE id = $1
-       LIMIT 1`,
-      [id]
-    );
-
-    if (existingResult.rows.length === 0) {
-      return res.status(404).json({ error: 'Attendance record not found' });
-    }
-
-    const existing = existingResult.rows[0];
-
-    const updatedResult = await query(
-      `UPDATE attendance
-       SET status = $1
-       WHERE id = $2
-       RETURNING id, cadet_name, date, flight, status, submitted_by, bulk_id, created_at`,
-      [status, id]
-    );
-
-    const updated = updatedResult.rows[0];
-
-    // Record attendance status change in revision history
-    await recordRevision('attendance', id, 'update', req.user?.name || 'unknown', req.user?.role || 'unknown',
-      { status: existing.status, cadet_name: existing.cadet_name, date: existing.date },
-      { status: updated.status, cadet_name: updated.cadet_name, date: updated.date }
-    );
-
-    if (ATTENDANCE_POINTS > 0) {
-      if (status === 'present') {
-        const cadetCheck = await query(
-          'SELECT is_nco, flight FROM cadets WHERE LOWER(name) = LOWER($1) LIMIT 1',
-          [existing.cadet_name]
-        );
-        const isIneligible =
-          cadetCheck.rows.length > 0 &&
-          (cadetCheck.rows[0].is_nco === true || String(cadetCheck.rows[0].flight || '').toLowerCase() === 'hq');
-
-        if (!isIneligible) {
-          const existingPoint = await query(
-            `SELECT id FROM points
-             WHERE LOWER(cadet_name) = LOWER($1)
-               AND DATE(date) = DATE($2)
-               AND type = 'attendance'
-             LIMIT 1`,
-            [existing.cadet_name, existing.date]
-          );
-
-          if (existingPoint.rows.length === 0) {
-            await query(
-              `INSERT INTO points (id, cadet_name, date, flight, reason, points, type, given_by, created_at, updated_at)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), NOW())`,
-              [
-                crypto.randomUUID(),
-                existing.cadet_name,
-                existing.date,
-                existing.flight,
-                'Attendance',
-                ATTENDANCE_POINTS,
-                'attendance',
-                req.user?.name || 'attendance-edit',
-              ]
-            );
-          }
-        }
-      } else {
-        const anyPresentSameDay = await query(
-          `SELECT id FROM attendance
-           WHERE LOWER(cadet_name) = LOWER($1)
-             AND DATE(date) = DATE($2)
-             AND status = 'present'
-           LIMIT 1`,
-          [existing.cadet_name, existing.date]
-        );
-
-        if (anyPresentSameDay.rows.length === 0) {
-          await query(
-            `DELETE FROM points
-             WHERE LOWER(cadet_name) = LOWER($1)
-               AND DATE(date) = DATE($2)
-               AND type = 'attendance'`,
-            [existing.cadet_name, existing.date]
-          );
-        }
-      }
-    }
-
-    let bulkTotalPresent: number | null = null;
-    if (existing.bulk_id) {
-      const countResult = await query(
-        `SELECT COUNT(*)::int AS total_present
-         FROM attendance
-         WHERE bulk_id = $1 AND status = 'present'`,
-        [existing.bulk_id]
-      );
-      bulkTotalPresent = Number(countResult.rows[0]?.total_present || 0);
-      await query(
-        `UPDATE attendance_bulks
-         SET total_present = $1
-         WHERE id = $2`,
-        [bulkTotalPresent, existing.bulk_id]
-      );
-    }
-
-    res.json({
-      record: {
-        id: updated.id,
-        cadetName: updated.cadet_name,
-        date: updated.date,
-        flight: updated.flight,
-        status: updated.status,
-        submittedBy: updated.submitted_by,
-        bulkId: updated.bulk_id,
-        createdAt: updated.created_at,
-      },
-      bulkTotalPresent,
-    });
-  } catch (error) {
-    console.error('Error in PUT /api/attendance/:id/status:', error);
-    res.status(500).json({ error: 'Failed to update attendance status' });
+  const user = req.user!;
+  if (!hasActionPermission(user, 'editAttendance')) return res.status(403).json({ error: 'Forbidden' });
+  const { id } = req.params;
+  const { status } = req.body || {};
+  if (!isUuid(id) || !['present', 'absent', 'authorised_absence'].includes(status)) {
+    return res.status(400).json({ error: 'Invalid attendance ID or status' });
   }
+
+  const saved = await attendanceTransaction(async db => {
+    const existing = (await db.query('SELECT * FROM attendance WHERE id = $1', [id])).rows[0];
+    if (!existing) return null;
+    const updated = (await db.query('UPDATE attendance SET status = $1 WHERE id = $2 RETURNING *', [status, id])).rows[0];
+    await syncAttendancePoints(db, updated.cadet_name, updated.date, user.name);
+    let bulkTotalPresent = null;
+    if (updated.bulk_id) {
+      const totals = await db.query(
+        `UPDATE attendance_bulks SET total_present = (
+           SELECT COUNT(*) FROM attendance WHERE bulk_id = $1 AND status = 'present'
+         ) WHERE id = $1 RETURNING total_present`, [updated.bulk_id]
+      );
+      bulkTotalPresent = totals.rows[0]?.total_present ?? null;
+    }
+    return { existing, updated, bulkTotalPresent };
+  });
+  if (!saved) return res.status(404).json({ error: 'Attendance record not found' });
+  await recordRevision('attendance', id, 'update', user.name, user.role, saved.existing, saved.updated);
+  res.json({ record: mapToClient('attendance', saved.updated), bulkTotalPresent: saved.bulkTotalPresent });
 });
 
-// POST /api/attendance/bulk — create a bulk attendance session with individual records
 app.post('/api/attendance/bulk', requireAuth, async (req: AuthRequest, res) => {
-  try {
-    if (!hasActionPermission(req.user, 'markAttendance')) {
-      return res.status(403).json({ error: 'You do not have permission to submit attendance' });
-    }
+  const user = req.user!;
+  if (!hasActionPermission(user, 'markAttendance')) return res.status(403).json({ error: 'Forbidden' });
 
-    const { entries, date, flightFilter } = req.body;
-    if (!entries || !Array.isArray(entries) || entries.length === 0) {
-      return res.status(400).json({ error: 'entries array is required' });
-    }
-
-    // Check attendance limit
-    const attendanceLimitCheck = checkAttendanceLimit(req.user!);
-    if (!attendanceLimitCheck.allowed) {
-      // Notify admin
-      await notifyAdminOfLimitReached(req.user!, 'attendance', `${req.user?.name} tried to submit attendance but hit daily limit`);
-      return res.status(429).json({ error: attendanceLimitCheck.message });
-    }
-
-    const user = (req as any).user;
-    const submittedBy = user?.name || 'unknown';
-    const totalPresent = entries.filter((e: any) => e.status === 'present').length;
-
-    // Create the bulk session record
-    const bulkId = crypto.randomUUID();
-    await query(
-      `INSERT INTO attendance_bulks (id, date, flight_filter, total_records, total_present, submitted_by, created_at)
-       VALUES ($1, $2, $3, $4, $5, $6, NOW())`,
-      [bulkId, date || new Date().toISOString(), flightFilter || 'all', entries.length, totalPresent, submittedBy]
-    );
-
-    // Insert all individual attendance records linked to this bulk
-    for (const entry of entries) {
-      const recordId = crypto.randomUUID();
-      await query(
-        `INSERT INTO attendance (id, cadet_name, date, flight, status, submitted_by, bulk_id, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())`,
-        [recordId, entry.cadetName, entry.date || date, entry.flight, entry.status || 'absent', submittedBy, bulkId]
-      );
-    }
-
-    // Award attendance points to present cadets (skip NCOs and HQ/Staff)
-    let pointsAwarded = 0;
-    const pointErrors: string[] = [];
-    if (ATTENDANCE_POINTS > 0) {
-      const presentEntries = entries.filter((e: any) => e.status === 'present');
-      for (const entry of presentEntries) {
-        try {
-          // Check if cadet is NCO or HQ — they can't receive points
-          const cadetCheck = await query(
-            'SELECT is_nco, flight FROM cadets WHERE LOWER(name) = LOWER($1) LIMIT 1',
-            [entry.cadetName]
-          );
-          if (cadetCheck.rows.length > 0) {
-            const { is_nco, flight: cadetFlight } = cadetCheck.rows[0];
-            if (is_nco || (cadetFlight && cadetFlight.toLowerCase() === 'hq')) {
-              continue; // Skip NCOs and HQ cadets
-            }
-          }
-          const pointId = crypto.randomUUID();
-          await query(
-            `INSERT INTO points (id, cadet_name, date, flight, reason, points, type, given_by, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), NOW())`,
-            [pointId, entry.cadetName, entry.date || date, entry.flight, 'Attendance', ATTENDANCE_POINTS, 'attendance', submittedBy]
-          );
-          pointsAwarded++;
-        } catch (pointErr: any) {
-          const errMsg = pointErr?.message || String(pointErr);
-          console.error(`Failed to award attendance point to ${entry.cadetName}:`, errMsg);
-          pointErrors.push(`${entry.cadetName}: ${errMsg}`);
-        }
-      }
-    }
-
-    // Increment usage counter for attendance
-    incrementAttendanceCount(req.user!.id);
-
-    res.status(201).json({
-      id: bulkId,
-      totalRecords: entries.length,
-      totalPresent,
-      pointsAwarded,
-      pointErrors: pointErrors.length > 0 ? pointErrors : undefined,
-      message: `Saved ${entries.length} attendance records, awarded ${pointsAwarded} x ${ATTENDANCE_POINTS}pt`,
-    });
-  } catch (error) {
-    console.error('Error in POST /api/attendance/bulk:', error);
-    res.status(500).json({ error: 'Failed to save bulk attendance' });
+  const { entries, date, flightFilter = 'all', requestId = crypto.randomUUID() } = req.body || {};
+  const parsedDate = typeof date === 'string' ? new Date(date) : null;
+  if (!isUuid(requestId) || !parsedDate || !Number.isFinite(parsedDate.getTime()) ||
+      typeof flightFilter !== 'string' || !Array.isArray(entries) || !entries.length || entries.length > 500) {
+    return res.status(400).json({ error: 'Invalid attendance session' });
   }
+  const names = entries.map(entry => typeof entry?.cadetName === 'string' ? entry.cadetName.trim().toLowerCase() : '');
+  if (names.some(name => !name) || new Set(names).size !== entries.length ||
+      entries.some(entry => !['present', 'absent', 'authorised_absence'].includes(entry.status))) {
+    return res.status(400).json({ error: 'The register must have one valid entry per cadet' });
+  }
+
+  const outcome = await attendanceTransaction(async db => {
+    const replay = (await db.query('SELECT * FROM attendance_bulks WHERE id = $1', [requestId])).rows[0];
+    if (replay) {
+      if (replay.submitted_by !== user.name || replay.total_records !== entries.length) {
+        return { status: 409, data: { error: 'This register ID is already in use' } };
+      }
+      return { status: 200, data: { id: requestId, totalPresent: replay.total_present, totalRecords: replay.total_records } };
+    }
+
+    const limit = checkAttendanceLimit(user);
+    if (!limit.allowed) return { status: 429, data: { error: limit.message } };
+
+    const roster = await db.query('SELECT name, flight FROM cadets WHERE LOWER(TRIM(name)) = ANY($1::text[])', [names]);
+    const byName = new Map(roster.rows.map(row => [row.name.trim().toLowerCase(), row]));
+    if (roster.rows.length !== entries.length || names.some(name => {
+      const cadet = byName.get(name);
+      return !cadet || cadet.flight.toLowerCase() === 'hq' || (flightFilter !== 'all' && cadet.flight !== flightFilter);
+    })) {
+      return { status: 400, data: { error: 'The roster has changed or contains an ambiguous name. Refresh and check the register.' } };
+    }
+
+    const totalPresent = entries.filter(entry => entry.status === 'present').length;
+    await db.query(
+      `INSERT INTO attendance_bulks (id, date, flight_filter, total_records, total_present, submitted_by)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [requestId, parsedDate, flightFilter, entries.length, totalPresent, user.name]
+    );
+    const records = names.map((name, index) => {
+      const cadet = byName.get(name)!;
+      return { cadet_name: cadet.name, flight: cadet.flight, status: entries[index].status };
+    });
+    await db.query(
+      `INSERT INTO attendance (cadet_name, date, flight, status, submitted_by, bulk_id)
+       SELECT cadet_name, $2, flight, status, $3, $4
+       FROM jsonb_populate_recordset(NULL::attendance, $1::jsonb)`,
+      [JSON.stringify(records), parsedDate, user.name, requestId]
+    );
+    const presentNames = records.filter(r => r.status === 'present').map(r => r.cadet_name);
+    const pointsAwarded = await awardAttendance(db, presentNames, parsedDate, user.name);
+    return { status: 201, data: { id: requestId, totalPresent, totalRecords: entries.length, pointsAwarded } };
+  });
+  if (outcome.status === 201) incrementAttendanceCount(user.id);
+  if (outcome.status === 429) {
+    await notifyAdminOfLimitReached(user, 'attendance', `${user.name} reached the daily register limit`);
+  }
+  res.status(outcome.status).json(outcome.data);
 });
 
-// DELETE /api/attendance/bulk/:id — delete a bulk session and its records
 app.delete('/api/attendance/bulk/:id', requireAuth, async (req: AuthRequest, res) => {
-  try {
-    if (!hasActionPermission(req.user, 'deleteAttendanceSessions')) {
-      return res.status(403).json({ error: 'You do not have permission to delete attendance sessions' });
+  const user = req.user!;
+  if (!hasActionPermission(user, 'deleteAttendanceSessions')) return res.status(403).json({ error: 'Forbidden' });
+  const { id } = req.params;
+  if (!isUuid(id)) return res.status(400).json({ error: 'Invalid session ID' });
+  const deleted = await attendanceTransaction(async db => {
+    const records = await db.query('DELETE FROM attendance WHERE bulk_id = $1 RETURNING cadet_name, date, status', [id]);
+    const result = await db.query('DELETE FROM attendance_bulks WHERE id = $1', [id]);
+    for (const record of records.rows) {
+      if (record.status === 'present') await syncAttendancePoints(db, record.cadet_name, record.date, user.name);
     }
-
-    const { id } = req.params;
-    await query('DELETE FROM attendance WHERE bulk_id = $1', [id]);
-    await query('DELETE FROM attendance_bulks WHERE id = $1', [id]);
-    res.json({ message: 'Bulk attendance session deleted' });
-  } catch (error) {
-    console.error('Error in DELETE /api/attendance/bulk/:id:', error);
-    res.status(500).json({ error: 'Failed to delete bulk attendance session' });
-  }
+    return result.rowCount;
+  });
+  if (!deleted) return res.status(404).json({ error: 'Attendance session not found' });
+  res.json({ message: 'Bulk attendance session deleted' });
 });
 
 // Attendance reports
 app.get('/api/attendance/reports', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const userRole = (req as any).user?.role;
-    const userName = (req as any).user?.name;
-
-    // Cadets should not access full attendance reports
-    if (userRole === 'cadet') {
-      return res.status(403).json({ error: 'Cadets cannot view full attendance reports' });
-    }
+    if (!canReadAllAttendance(req.user)) return res.status(403).json({ error: 'Forbidden' });
 
     const summaryResult = await query(
       `SELECT cadet_name,
@@ -3089,8 +3063,9 @@ app.get('/api/attendance/reports', requireAuth, async (req: AuthRequest, res) =>
 });
 
 // ========== COMPREHENSIVE INTEGRITY CHECKS ==========
-app.get('/api/integrity-check', async (req, res) => {
+app.get('/api/integrity-check', requireAuth, requireAnyTab('integrity'), async (req, res) => {
   try {
+    await Promise.all([ensureRewardsSchema(), ensureTicketsSchema()]);
     const checks: Array<{ name: string; category: string; status: string; message: string; details?: string }> = [];
 
     // Helper to add a check result
@@ -3369,7 +3344,7 @@ app.get('/api/integrity-check', async (req, res) => {
     ] = await Promise.all([
       query(`SELECT p.id, p.cadet_name, p.points FROM points p INNER JOIN cadets c ON LOWER(c.name) = LOWER(p.cadet_name) WHERE c.is_nco = true`).catch(() => ({ rows: [] })),
       query(`SELECT p.id, p.cadet_name, p.points FROM points p INNER JOIN cadets c ON LOWER(c.name) = LOWER(p.cadet_name) WHERE LOWER(c.flight) = 'hq'`).catch(() => ({ rows: [] })),
-      query(`SELECT p.id, p.cadet_name, p.date FROM points p LEFT JOIN attendance a ON LOWER(a.cadet_name) = LOWER(p.cadet_name) AND a.date = p.date WHERE p.type = 'attendance' AND a.id IS NULL`),
+      query(`SELECT p.id, p.cadet_name, p.date FROM points p LEFT JOIN attendance a ON LOWER(a.cadet_name) = LOWER(p.cadet_name) AND a.date::date = p.date::date AND a.status = 'present' WHERE p.type = 'attendance' AND a.id IS NULL`),
     ]);
 
     add('Business Rules', 'NCOs Have No Points',
@@ -3568,69 +3543,6 @@ app.get('/api/integrity-check', async (req, res) => {
   }
 });
 // File upload endpoint — requires authentication, validates MIME type and size
-app.post('/api/upload', uploadLimiter, requireAuth, (req: AuthRequest, res: Response, next: NextFunction) => {
-  upload.single('file')(req, res, (err: any) => {
-    if (err) {
-      if (err.code === 'LIMIT_FILE_SIZE') {
-        return res.status(413).json({ error: `File too large. Maximum size is ${MAX_FILE_SIZE / 1024 / 1024} MB.` });
-      }
-      return res.status(400).json({ error: err.message || 'Upload failed' });
-    }
-    try {
-      if (!req.file) {
-        return res.status(400).json({ error: 'No file uploaded' });
-      }
-      const fileUrl = `/uploads/${req.file.filename}`;
-      console.log(`[Upload] ${req.user?.name || 'unknown'} uploaded ${req.file.originalname} (${req.file.mimetype}, ${req.file.size} bytes)`);
-      res.json({ 
-        success: true, 
-        file: {
-          url: fileUrl,
-          filename: req.file.filename,
-          originalname: req.file.originalname,
-          size: req.file.size,
-          mimetype: req.file.mimetype
-        }
-      });
-    } catch (error) {
-      console.error('Error handling file upload:', error);
-      res.status(500).json({ error: 'Failed to handle file upload' });
-    }
-  });
-});
-
-// Alias for ticket evidence uploads (matches client-side api.uploadTicketEvidence)
-app.post('/api/upload/ticket-evidence', uploadLimiter, requireAuth, (req: AuthRequest, res: Response, next: NextFunction) => {
-  upload.single('file')(req, res, (err: any) => {
-    if (err) {
-      if (err.code === 'LIMIT_FILE_SIZE') {
-        return res.status(413).json({ error: `File too large. Maximum size is ${MAX_FILE_SIZE / 1024 / 1024} MB.` });
-      }
-      return res.status(400).json({ error: err.message || 'Upload failed' });
-    }
-    try {
-      if (!req.file) {
-        return res.status(400).json({ error: 'No file uploaded' });
-      }
-      const fileUrl = `/uploads/${req.file.filename}`;
-      console.log(`[Upload/Evidence] ${req.user?.name || 'unknown'} uploaded ${req.file.originalname} (${req.file.mimetype}, ${req.file.size} bytes)`);
-      res.json({ 
-        success: true, 
-        file: {
-          url: fileUrl,
-          filename: req.file.filename,
-          originalname: req.file.originalname,
-          size: req.file.size,
-          mimetype: req.file.mimetype
-        }
-      });
-    } catch (error) {
-      console.error('Error handling file upload:', error);
-      res.status(500).json({ error: 'Failed to handle file upload' });
-    }
-  });
-});
-
 // ========== REWARD SUGGESTIONS & VOTING ENDPOINTS ==========
 
 // Ensure rewards schema has winner_name, status, and suggestion tables
@@ -3893,11 +3805,36 @@ app.post('/api/notifications/read-all', requireAuth, async (req: AuthRequest, re
   res.json({ success: true });
 });
 
-// My Points endpoint — returns points for a specific cadet
-app.get('/api/my-points', requireAuth, async (req: AuthRequest, res: Response) => {
+// Return totals only. Hidden tabs never expose their underlying figures.
+app.get('/api/home', requireAuth, requireRole(['cadet']), async (req: AuthRequest, res) => {
+  const user = req.user!;
+  await ensureTicketsSchema();
+  const summary = await query(
+    `SELECT
+      CASE WHEN $1 THEN (SELECT COALESCE(SUM(points), 0) FROM points WHERE LOWER(cadet_name) = LOWER($4)) END AS points,
+      CASE WHEN $2 THEN (SELECT json_build_object('total', COUNT(*), 'present', COUNT(*) FILTER (WHERE status = 'present'))
+                        FROM attendance WHERE LOWER(cadet_name) = LOWER($4)) END AS attendance,
+      CASE WHEN $3 THEN (SELECT COUNT(*)::int FROM tickets WHERE status = 'open'
+        AND (created_by_user_id = $5 OR (created_by_user_id IS NULL AND created_by = $6))) END AS tickets`,
+    [!!user.cadetName && hasTabPermission(user, 'mypoints'), !!user.cadetName && hasTabPermission(user, 'myattendance'),
+      hasTabPermission(user, 'tickets'), user.cadetName, user.id, user.name]
+  );
+  const row = summary.rows[0];
+  res.json({ ...row, points: row.points === null ? null : Number(row.points) });
+});
+
+app.get('/api/my-attendance', requireAuth, requireAnyTab('myattendance'), async (req: AuthRequest, res) => {
+  const result = await query(
+    'SELECT * FROM attendance WHERE LOWER(cadet_name) = LOWER($1) ORDER BY date DESC NULLS LAST',
+    [req.user?.cadetName || req.user?.name]
+  );
+  res.json(mapRowsToClient('attendance', result.rows));
+});
+
+app.get('/api/my-points', requireAuth, requireAnyTab('mypoints'), async (req: AuthRequest, res: Response) => {
   try {
-    const cadetName = req.query.name as string;
-    if (!cadetName) {
+    const cadetName = req.user?.cadetName || req.user?.name;
+    if (typeof cadetName !== 'string' || !cadetName) {
       return res.status(400).json({ error: 'Missing name parameter' });
     }
     const result = await query(
@@ -3910,7 +3847,7 @@ app.get('/api/my-points', requireAuth, async (req: AuthRequest, res: Response) =
       date: row.date,
       flight: row.flight,
       reason: row.reason,
-      points: row.points,
+      points: Number(row.points),
       type: row.type,
       givenBy: row.given_by,
       createdAt: row.created_at,
@@ -3926,27 +3863,63 @@ app.get('/api/my-points', requireAuth, async (req: AuthRequest, res: Response) =
 
 // ========== TICKETS ENDPOINTS ==========
 
-async function ensureTicketsSchema() {
-  // Create table if it doesn't exist (safe on any DB)
-  await query(`
-    CREATE TABLE IF NOT EXISTS tickets (
-      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-      title VARCHAR NOT NULL,
-      description TEXT,
-      created_by VARCHAR NOT NULL,
-      created_at TIMESTAMP DEFAULT NOW()
-    )
-  `).catch(() => {});
-  // Add all optional columns safely
-  await query(`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS assigned_to VARCHAR`).catch(() => {});
-  await query(`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS status VARCHAR DEFAULT 'open'`).catch(() => {});
-  await query(`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS priority VARCHAR DEFAULT 'medium'`).catch(() => {});
-  await query(`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP`).catch(() => {});
-  await query(`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS type VARCHAR DEFAULT 'Request'`).catch(() => {});
-  await query(`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS category VARCHAR DEFAULT 'Other'`).catch(() => {});
-  await query(`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS evidence_url TEXT`).catch(() => {});
-  await query(`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS comments JSONB DEFAULT '[]'::jsonb`).catch(() => {});
-  await query(`UPDATE tickets SET comments = '[]'::jsonb WHERE comments IS NULL`).catch(() => {});
+let ticketsSchemaPromise: Promise<void> | undefined;
+function ensureTicketsSchema() {
+  ticketsSchemaPromise ??= (async () => {
+    await query(`
+      CREATE TABLE IF NOT EXISTS tickets (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        title VARCHAR NOT NULL,
+        description TEXT,
+        created_by VARCHAR NOT NULL,
+        created_at TIMESTAMP DEFAULT NOW()
+      )
+    `);
+    await query(`
+      ALTER TABLE tickets
+        ADD COLUMN IF NOT EXISTS assigned_to VARCHAR,
+        ADD COLUMN IF NOT EXISTS status VARCHAR DEFAULT 'open',
+        ADD COLUMN IF NOT EXISTS priority VARCHAR DEFAULT 'medium',
+        ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP,
+        ADD COLUMN IF NOT EXISTS type VARCHAR DEFAULT 'Request',
+        ADD COLUMN IF NOT EXISTS category VARCHAR DEFAULT 'Other',
+        ADD COLUMN IF NOT EXISTS evidence_url TEXT,
+        ADD COLUMN IF NOT EXISTS comments JSONB DEFAULT '[]'::jsonb,
+        ADD COLUMN IF NOT EXISTS created_by_user_id UUID
+    `);
+  })().catch(error => {
+    ticketsSchemaPromise = undefined;
+    throw error;
+  });
+  return ticketsSchemaPromise;
+}
+
+function canReviewTickets(user: UserJwtPayload) {
+  return ['snco', 'admin', 'staff'].includes(user.role) && hasTabPermission(user, 'tickets');
+}
+
+function canReadTicket(user: UserJwtPayload, ticket: any) {
+  return canReviewTickets(user) || (ticket.created_by_user_id
+    ? ticket.created_by_user_id === user.id
+    : ticket.created_by === user.name);
+}
+
+function safeEvidenceLink(value: unknown): string | null {
+  if (typeof value !== 'string' || value.length > 2048) return null;
+  try {
+    const url = new URL(value);
+    if (url.protocol === 'https:' && !url.username && !url.password) return url.href;
+  } catch {
+    // Stored relative upload paths are handled by the authenticated evidence route.
+  }
+  return null;
+}
+
+function evidenceFilename(value: unknown): string | null {
+  if (typeof value !== 'string' || !value.startsWith('/uploads/')) return null;
+  const filename = value.slice('/uploads/'.length);
+  const ext = path.extname(filename);
+  return isUuid(path.basename(filename, ext)) && /^\.[a-z0-9]{1,10}$/i.test(ext) ? filename : null;
 }
 
 function mapTicket(row: any) {
@@ -3955,7 +3928,8 @@ function mapTicket(row: any) {
     type: row.type || 'Request',
     category: row.category || row.title || 'Other',
     description: row.description,
-    evidenceUrl: row.evidence_url,
+    evidenceUrl: evidenceFilename(row.evidence_url) ? null : safeEvidenceLink(row.evidence_url),
+    hasAttachment: !!evidenceFilename(row.evidence_url),
     createdBy: row.created_by,
     status: row.status || 'open',
     priority: row.priority || 'medium',
@@ -3977,120 +3951,118 @@ app.get('/api/tickets/debug', requireAuth, requireRole(['snco', 'admin']), async
 });
 
 // GET /api/tickets — admins see all, cadets see their own
-app.get('/api/tickets', requireAuth, async (req: AuthRequest, res) => {
-  try {
-    await ensureTicketsSchema();
-    const user = req.user!;
-    let result;
-    if (user.role === 'cadet') {
-      result = await query('SELECT * FROM tickets WHERE created_by = $1 ORDER BY created_at DESC', [user.name]);
-    } else {
-      result = await query('SELECT * FROM tickets ORDER BY created_at DESC');
-    }
-    res.json({ tickets: result.rows.map(mapTicket) });
-  } catch (error: any) {
-    console.error('Error in GET /api/tickets:', error);
-    res.status(500).json({ error: 'Failed to fetch tickets', detail: error?.message });
-  }
-});
-
-// POST /api/tickets — any authenticated user can submit
-app.post('/api/tickets', ticketLimiter, requireAuth, async (req: AuthRequest, res) => {
-  try {
-    await ensureTicketsSchema();
-    const user = req.user!;
-    const { type, category, description, evidenceUrl } = req.body || {};
-    if (!description?.trim()) {
-      return res.status(400).json({ error: 'Description is required' });
-    }
-    const id = crypto.randomUUID();
-    // Insert using only the guaranteed base columns (everything else has a DEFAULT or is nullable)
-    await query(
-      `INSERT INTO tickets (id, title, description, created_by, created_at)
-       VALUES ($1, $2, $3, $4, NOW())`,
-      [id, category || type || 'Ticket', description.trim(), user.name]
+app.get('/api/tickets', requireAuth, requireAnyTab('tickets'), async (req: AuthRequest, res) => {
+  await ensureTicketsSchema();
+  const user = req.user!;
+  const result = canReviewTickets(user)
+    ? await query('SELECT * FROM tickets ORDER BY created_at DESC')
+    : await query(
+      'SELECT * FROM tickets WHERE created_by_user_id = $1 OR (created_by_user_id IS NULL AND created_by = $2) ORDER BY created_at DESC',
+      [user.id, user.name]
     );
-    // Update extended columns (added by ensureTicketsSchema)
-    await query(`UPDATE tickets SET type = $1, category = $2, evidence_url = $3 WHERE id = $4`,
-      [type || 'Request', category || 'Other', evidenceUrl || null, id]
-    ).catch(() => {});
-    await query(`UPDATE tickets SET comments = '[]'::jsonb WHERE id = $1 AND comments IS NULL`, [id]).catch(() => {});
-    const result = await query('SELECT * FROM tickets WHERE id = $1', [id]);
+  res.json({ tickets: result.rows.map(mapTicket) });
+});
+
+app.get('/api/tickets/:id/evidence', requireAuth, requireAnyTab('tickets'), async (req: AuthRequest, res) => {
+  if (!isUuid(req.params.id)) return res.sendStatus(404);
+  await ensureTicketsSchema();
+  const ticket = (await query('SELECT * FROM tickets WHERE id = $1', [req.params.id])).rows[0];
+  if (!ticket || !canReadTicket(req.user!, ticket)) return res.sendStatus(404);
+  const filename = evidenceFilename(ticket.evidence_url);
+  if (!filename) return res.sendStatus(404);
+
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.download(path.join(UPLOADS_DIR, filename), `ticket-evidence${path.extname(filename)}`, error => {
+    if (error && !res.headersSent) res.status(404).json({ error: 'Evidence file unavailable' });
+  });
+});
+
+app.post('/api/tickets', requireAuth, ticketLimiter, requireAnyTab('tickets'), parseTicketEvidence, async (req: AuthRequest, res) => {
+  const user = req.user!;
+  const { type = 'Request', category = 'Other', description, evidenceUrl } = req.body || {};
+  if (typeof description !== 'string' || !description.trim() || description.length > 8000 ||
+      typeof category !== 'string' || !category.trim() || category.length > 120 || !['Request', 'Issue'].includes(type)) {
+    return res.status(400).json({ error: 'Enter a valid category and description' });
+  }
+  const link = evidenceUrl ? safeEvidenceLink(evidenceUrl) : null;
+  if (!req.file && evidenceUrl && !link) return res.status(400).json({ error: 'Enter an HTTPS evidence link' });
+
+  await ensureTicketsSchema();
+  let filename: string | undefined;
+  try {
+    if (req.file) {
+      filename = `${crypto.randomUUID()}${EVIDENCE_EXTENSIONS.get(req.file.mimetype)}`;
+      await fs.promises.writeFile(path.join(UPLOADS_DIR, filename), req.file.buffer, { flag: 'wx' });
+    }
+    const result = await query(
+      `INSERT INTO tickets (title, description, created_by, created_by_user_id, type, category, evidence_url)
+       VALUES ($1, $2, $3, $4, $5, $1, $6) RETURNING *`,
+      [category.trim(), description.trim(), user.name, user.id, type, filename ? `/uploads/${filename}` : link]
+    );
     res.status(201).json({ ticket: mapTicket(result.rows[0]) });
-  } catch (error: any) {
-    console.error('Error in POST /api/tickets:', error);
-    res.status(500).json({ error: 'Failed to create ticket', detail: error?.message });
+  } catch (error) {
+    if (filename) await fs.promises.unlink(path.join(UPLOADS_DIR, filename)).catch(() => {});
+    throw error;
   }
 });
 
-// PUT /api/tickets/:id — approve / reject / comment
-app.put('/api/tickets/:id', requireAuth, async (req: AuthRequest, res) => {
-  try {
-    await ensureTicketsSchema();
-    const user = req.user!;
-    const { id } = req.params;
-    const { action, points, reason, comment } = req.body || {};
+app.put('/api/tickets/:id', requireAuth, ticketLimiter, requireAnyTab('tickets'), async (req: AuthRequest, res) => {
+  const user = req.user!;
+  const { id } = req.params;
+  const { action, points, reason, comment } = req.body || {};
+  if (!isUuid(id) || !['approve', 'reject', 'comment'].includes(action)) {
+    return res.status(400).json({ error: 'Invalid ticket ID or action' });
+  }
+  if (action === 'comment' && (typeof comment !== 'string' || !comment.trim() || comment.length > 4000)) {
+    return res.status(400).json({ error: 'Enter a comment of up to 4000 characters' });
+  }
+  if (action !== 'comment' && !canReviewTickets(user)) return res.status(403).json({ error: 'Forbidden' });
 
-    const existing = await query('SELECT * FROM tickets WHERE id = $1', [id]);
-    if (existing.rows.length === 0) return res.status(404).json({ error: 'Ticket not found' });
-    const ticket = existing.rows[0];
-
-    if (action === 'approve') {
-      if (!['snco', 'admin', 'staff'].includes(user.role)) {
-        return res.status(403).json({ error: 'Only admins can approve tickets' });
-      }
-      // Award points to the cadet if points provided
-      if (points && Number(points) > 0) {
-        const cadetResult = await query('SELECT flight FROM cadets WHERE LOWER(name) = LOWER($1) LIMIT 1', [ticket.created_by]);
-        const flight = cadetResult.rows[0]?.flight || '';
-        const pointId = crypto.randomUUID();
-        await query(
-          `INSERT INTO points (id, cadet_name, date, flight, reason, points, type, given_by, created_at, updated_at)
-           VALUES ($1, $2, NOW(), $3, $4, $5, 'ticket', $6, NOW(), NOW())`,
-          [pointId, ticket.created_by, flight, reason || `Ticket: ${ticket.category}`, Number(points), user.name]
-        );
-      }
-      // Add a system comment
-      const existingComments = Array.isArray(ticket.comments) ? ticket.comments : (ticket.comments ? JSON.parse(ticket.comments) : []);
-      const newComment = { id: crypto.randomUUID(), author: user.name, text: `✅ Approved${points ? ` — ${points} points awarded` : ''}${reason ? `: ${reason}` : ''}`, createdAt: new Date().toISOString() };
-      const updatedComments = [...existingComments, newComment];
-      await query(
-        `UPDATE tickets SET status = 'approved', updated_at = NOW(), comments = $1 WHERE id = $2`,
-        [JSON.stringify(updatedComments), id]
-      );
-    } else if (action === 'reject') {
-      if (!['snco', 'admin', 'staff'].includes(user.role)) {
-        return res.status(403).json({ error: 'Only admins can reject tickets' });
-      }
-      const existingComments = Array.isArray(ticket.comments) ? ticket.comments : (ticket.comments ? JSON.parse(ticket.comments) : []);
-      const newComment = { id: crypto.randomUUID(), author: user.name, text: `❌ Rejected${reason ? `: ${reason}` : ''}`, createdAt: new Date().toISOString() };
-      const updatedComments = [...existingComments, newComment];
-      await query(
-        `UPDATE tickets SET status = 'rejected', updated_at = NOW(), comments = $1 WHERE id = $2`,
-        [JSON.stringify(updatedComments), id]
-      );
-    } else if (action === 'comment') {
-      if (!comment?.trim()) return res.status(400).json({ error: 'Comment text required' });
-      const existingComments = Array.isArray(ticket.comments) ? ticket.comments : (ticket.comments ? JSON.parse(ticket.comments) : []);
-      const newComment = { id: crypto.randomUUID(), author: user.name, text: comment.trim(), createdAt: new Date().toISOString() };
-      const updatedComments = [...existingComments, newComment];
-      await query(
-        `UPDATE tickets SET updated_at = NOW(), comments = $1 WHERE id = $2`,
-        [JSON.stringify(updatedComments), id]
-      );
-    } else {
-      return res.status(400).json({ error: 'Invalid action' });
+  await ensureTicketsSchema();
+  const result = await inTransaction(async db => {
+    const ticket = (await db.query('SELECT * FROM tickets WHERE id = $1 FOR UPDATE', [id])).rows[0];
+    if (!ticket || !canReadTicket(user, ticket)) return { status: 404, data: { error: 'Ticket not found' } };
+    if (action !== 'comment' && (ticket.status || 'open') !== 'open') {
+      return { status: 409, data: { error: 'This ticket has already been reviewed' } };
     }
 
-    const updated = await query('SELECT * FROM tickets WHERE id = $1', [id]);
-    res.json({ ticket: mapTicket(updated.rows[0]) });
-  } catch (error) {
-    console.error('Error in PUT /api/tickets/:id:', error);
-    res.status(500).json({ error: 'Failed to update ticket' });
-  }
+    const reviewReason = typeof reason === 'string' ? reason.trim().slice(0, 1000) : '';
+    const award = action === 'approve' && points != null ? Number(points) : 0;
+    if (!Number.isFinite(award) || award < 0 || !Number.isInteger(award)) {
+      return { status: 400, data: { error: 'Enter a valid whole number of points' } };
+    }
+    if (award > 0) {
+      const cadets = await db.query(
+        `SELECT c.name, c.flight, c.is_nco FROM cadets c
+         WHERE (CASE WHEN $1::uuid IS NULL THEN LOWER(c.name) = LOWER($2)
+           ELSE c.id = (SELECT cadet_id FROM app_users WHERE id = $1) END) LIMIT 2`,
+        [ticket.created_by_user_id, ticket.created_by]
+      );
+      const cadet = cadets.rows[0];
+      if (cadets.rows.length !== 1 || cadet.is_nco || cadet.flight.toLowerCase() === 'hq' || !checkPointsLimit(user, award).allowed) {
+        return { status: 400, data: { error: 'The selected points or cadet are ineligible for this award' } };
+      }
+      await db.query(
+        `INSERT INTO points (cadet_name, date, flight, reason, points, type, given_by)
+         VALUES ($1, NOW(), $2, $3, $4, 'ticket', $5)`,
+        [cadet.name, cadet.flight, reviewReason || `Ticket: ${ticket.category}`, award, user.name]
+      );
+    }
+    const status = action === 'comment' ? ticket.status : action === 'approve' ? 'approved' : 'rejected';
+    const message = action === 'comment' ? comment.trim()
+      : `${action === 'approve' ? 'Approved' : 'Rejected'}${award ? ` (${award} points)` : ''}${reviewReason ? `. ${reviewReason}` : ''}`;
+    const entry = { id: crypto.randomUUID(), author: user.name, text: message, createdAt: new Date().toISOString() };
+    const updated = await db.query(
+      `UPDATE tickets SET status = $1, updated_at = NOW(), comments = COALESCE(comments, '[]'::jsonb) || $2::jsonb
+       WHERE id = $3 RETURNING *`,
+      [status, JSON.stringify([entry]), id]
+    );
+    return { status: 200, data: { ticket: mapTicket(updated.rows[0]) } };
+  });
+  res.status(result.status).json(result.data);
 });
 
-// DELETE /api/tickets/:id
 app.delete('/api/tickets/:id', requireAuth, requireRole(['snco', 'admin']), async (req, res) => {
   try {
     await query('DELETE FROM tickets WHERE id = $1', [req.params.id]);
@@ -4202,7 +4174,7 @@ ${stack.split('\n').slice(0, 10).join('\n')}
 });
 
 // Start server
-app.listen(PORT, () => {
+app.listen(PORT, process.env.FLIGHT_POINTS_HOST || '0.0.0.0', () => {
   console.log(`Server running on http://localhost:${PORT}`);
   console.log('Security: helmet enabled, auth enforced on data endpoints, upload restrictions active');
   // Warm up role defaults cache

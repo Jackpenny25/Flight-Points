@@ -155,10 +155,8 @@ export function CadetsManager({ accessToken }: CadetsManagerProps) {
       const res = await api.getCadets();
       if (Array.isArray(res)) {
         setCadets(res);
-        localStorage.setItem('cadets', JSON.stringify(res));
       } else if (res && Array.isArray(res.cadets)) {
         setCadets(res.cadets);
-        localStorage.setItem('cadets', JSON.stringify(res.cadets));
       } else {
         setCadets([]);
         toast.error('No cadets found');
@@ -169,16 +167,6 @@ export function CadetsManager({ accessToken }: CadetsManagerProps) {
     } finally {
       setLoading(false);
     }
-  };
-
-  // helper: dedupe cadets array by `id`, preferring items from `overrides` when ids conflict
-  const mergeAndDedupe = (existing: Cadet[], overrides: Cadet[]) => {
-    const map = new Map<string, Cadet>();
-    // keep existing first
-    for (const c of existing || []) map.set(c.id, c);
-    // then apply overrides (they replace existing entries)
-    for (const c of overrides || []) map.set(c.id, c);
-    return Array.from(map.values());
   };
 
   const parseCSV = (text: string) => {
@@ -235,21 +223,10 @@ export function CadetsManager({ accessToken }: CadetsManagerProps) {
         }
       }));
       const failures = results.filter(r => !r.ok);
-      const successesWithCadets = results.filter((r: any) => r.ok && r.cadet).map((r: any) => r.cadet as Cadet);
-      if (successesWithCadets.length > 0) {
-        try {
-          const existing = JSON.parse(localStorage.getItem('cadets') || '[]');
-          const merged = mergeAndDedupe(Array.isArray(existing) ? existing : [], successesWithCadets);
-          localStorage.setItem('cadets', JSON.stringify(merged));
-          setCadets(merged);
-        } catch (err) {
-          console.error('Failed updating local cadets after import', err);
-        }
-      }
       if (failures.length > 0) {
         toast.error(`Imported with ${failures.length} failures`);
       } else {
-        toast.success(`Imported ${successesWithCadets.length} cadets (persisted locally)`);
+        toast.success(`Imported ${results.length - failures.length} cadets`);
       }
       fetchCadets();
     } catch (err) {
@@ -263,20 +240,9 @@ export function CadetsManager({ accessToken }: CadetsManagerProps) {
   const handleMoveCadet = async (cadetId: string, newFlight: string) => {
     if (!ensureAdminPin()) return;
     try {
-      // Get existing cadets from local storage
-      const existingCadets = JSON.parse(localStorage.getItem('cadets') || '[]');
-
-      // Update the cadet's flight
-      const updatedCadets = (Array.isArray(existingCadets) ? existingCadets : []).map((cadet: Cadet) =>
-        cadet.id === cadetId ? { ...cadet, flight: newFlight, updatedAt: new Date().toISOString() } : cadet
-      );
-
-      // Save back to localStorage (dedupe safety)
-      const deduped = mergeAndDedupe([], updatedCadets);
-      localStorage.setItem('cadets', JSON.stringify(deduped));
-
-      // Update state
-      setCadets(deduped);
+      const saved = await api.updateCadet(cadetId, { flight: newFlight });
+      if (!saved?.id) throw new Error(saved?.error || 'Move failed');
+      setCadets(prev => prev.map(c => c.id === saved.id ? saved : c));
       toast.success('Cadet moved');
     } catch (err) {
       console.error('Error moving cadet:', err);
@@ -302,10 +268,7 @@ export function CadetsManager({ accessToken }: CadetsManagerProps) {
       if (editFlight === 'hq') payload.rank = editRank;
       const res = await api.updateCadet(editingCadet.id, payload);
       if (res && res.id) {
-        const existing = JSON.parse(localStorage.getItem('cadets') || '[]');
-        const updated = (Array.isArray(existing) ? existing : []).map((c: Cadet) => c.id === res.id ? res : c);
-        localStorage.setItem('cadets', JSON.stringify(updated));
-        setCadets(updated);
+        setCadets(prev => prev.map(c => c.id === res.id ? res : c));
         toast.success('Cadet updated');
         setEditOpen(false);
         setEditingCadet(null);
@@ -328,7 +291,6 @@ export function CadetsManager({ accessToken }: CadetsManagerProps) {
       if (res && res.id) {
         const updated = cadets.map(c => c.id === cadet.id ? { ...c, isNco: newValue } : c);
         setCadets(updated);
-        localStorage.setItem('cadets', JSON.stringify(updated));
         toast.success(`${cadet.name} ${newValue ? 'marked as NCO — cannot receive points' : 'unmarked as NCO — can receive points again'}`);
       } else {
         toast.error(res?.error || 'Failed to update NCO status');
@@ -512,10 +474,7 @@ export function CadetsManager({ accessToken }: CadetsManagerProps) {
       if (flight === 'hq' && rank) payload.rank = rank;
       const res = await api.createCadet(payload);
       if (res && res.id) {
-        const existing = JSON.parse(localStorage.getItem('cadets') || '[]');
-        const merged = Array.isArray(existing) ? existing.concat(res) : [res];
-        localStorage.setItem('cadets', JSON.stringify(merged));
-        setCadets(merged);
+        setCadets(prev => [...prev, res]);
         toast.success(flight === 'hq' ? 'Staff member added!' : 'Cadet added successfully!');
         setName('');
         setFlight('');
@@ -546,10 +505,7 @@ export function CadetsManager({ accessToken }: CadetsManagerProps) {
     try {
       const res = await api.deleteCadet(cadetId);
       if (res && (res.success || res.id || res.deleted)) {
-        const existingCadets = JSON.parse(localStorage.getItem('cadets') || '[]');
-        const updatedCadets = existingCadets.filter((cadet: Cadet) => cadet.id !== cadetId);
-        localStorage.setItem('cadets', JSON.stringify(updatedCadets));
-        setCadets(updatedCadets);
+        setCadets(prev => prev.filter(c => c.id !== cadetId));
         toast.success('Cadet removed successfully');
       } else {
         toast.error(res?.error || 'Failed to remove cadet');

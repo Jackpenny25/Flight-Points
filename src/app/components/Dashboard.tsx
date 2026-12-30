@@ -1,32 +1,36 @@
-import { useState, useEffect } from 'react';
+import { lazy, Suspense, useState, useEffect } from 'react';
+import { Toaster } from './ui/sonner';
+import { Home } from './Home';
 import TopNav from './TopNav';
 import { Button } from './ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from './ui/dialog';
 import { Input } from './ui/input';
-import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/card';
-import { LogOut, Award, TrendingUp, Users, CalendarDays, Shield, FileText, Gift } from 'lucide-react';
-import { PointsManager } from './PointsManager';
-import { Leaderboards } from './Leaderboards';
-import { AdminPointGivers } from './AdminPointGivers';
-import { CadetsManager } from './CadetsManager';
-import { AttendanceManager } from './AttendanceManager';
-import { DataIntegrity } from './DataIntegrity';
-import { EffectivePermissions } from './EffectivePermissions';
-import { ReportsExport } from './ReportsExport';
-import { api } from '../../utils/api';
+import { Tabs, TabsContent } from './ui/tabs';
+import { House, LogOut, Award, TrendingUp, Users, CalendarDays, Shield, FileText, Gift } from 'lucide-react';
+import { useFlightSession } from './FlightSession';
+import { clearAdminSafeguardToken } from '../../utils/adminSafeguard';
 import { logout } from '../../utils/auth';
-import AdminSignups from './AdminSignups';
-import { MyPoints } from './MyPoints';
-import { MyAttendance } from './MyAttendance';
 import { NotificationCenter } from './NotificationCenter';
-import { Tickets } from './Tickets';
-import { TicketsAdmin } from './TicketsAdmin';
 import { PrivacyPolicyModal } from './PrivacyPolicyModal';
-import { Rewards } from './Rewards';
-import { PresentationEditor } from './PresentationEditor';
 import { getEffectivePermissions } from '../../utils/permissions';
 // PresentationMode is launched from within PresentationEditor
+
+const RolePreview = lazy(() => import('./RolePreview'));
+const AdminPointGivers = lazy(() => import('./AdminPointGivers').then(m => ({ default: m.AdminPointGivers })));
+const CadetsManager = lazy(() => import('./CadetsManager').then(m => ({ default: m.CadetsManager })));
+const AttendanceManager = lazy(() => import('./AttendanceManager').then(m => ({ default: m.AttendanceManager })));
+const DataIntegrity = lazy(() => import('./DataIntegrity').then(m => ({ default: m.DataIntegrity })));
+const EffectivePermissions = lazy(() => import('./EffectivePermissions').then(m => ({ default: m.EffectivePermissions })));
+const ReportsExport = lazy(() => import('./ReportsExport').then(m => ({ default: m.ReportsExport })));
+const AdminSignups = lazy(() => import('./AdminSignups'));
+const MyPoints = lazy(() => import('./MyPoints').then(m => ({ default: m.MyPoints })));
+const MyAttendance = lazy(() => import('./MyAttendance').then(m => ({ default: m.MyAttendance })));
+const Tickets = lazy(() => import('./Tickets').then(m => ({ default: m.Tickets })));
+const TicketsAdmin = lazy(() => import('./TicketsAdmin').then(m => ({ default: m.TicketsAdmin })));
+const Rewards = lazy(() => import('./Rewards').then(m => ({ default: m.Rewards })));
+const PresentationEditor = lazy(() => import('./PresentationEditor').then(m => ({ default: m.PresentationEditor })));
+const Leaderboards = lazy(() => import('./Leaderboards').then(m => ({ default: m.Leaderboards })));
+const PointsManager = lazy(() => import('./PointsManager').then(m => ({ default: m.PointsManager })));
 
 interface DashboardProps {
   user: any;
@@ -34,7 +38,22 @@ interface DashboardProps {
   onLogout: () => void;
 }
 
-export function Dashboard({ user, accessToken, onLogout }: DashboardProps) {
+export function Dashboard(props: DashboardProps) {
+  const [showPreview, setShowPreview] = useState(false);
+  if (showPreview) return (
+    <Suspense fallback={<p role="status" className="p-8 text-center">Preparing demo…</p>}>
+      <RolePreview exit={() => setShowPreview(false)} />
+    </Suspense>
+  );
+  return <DashboardView {...props} startPreview={() => {
+    sessionStorage.removeItem('adminPinVerified');
+    clearAdminSafeguardToken();
+    setShowPreview(true);
+  }} />;
+}
+
+export function DashboardView({ user, accessToken, onLogout, startPreview }: DashboardProps & { startPreview?: () => void }) {
+  const { api, preview } = useFlightSession();
   const userRole = user?.user_metadata?.role || 'cadet';
   const effectivePermissions = getEffectivePermissions(userRole, user?.user_metadata?.permissions || {});
 
@@ -79,17 +98,7 @@ export function Dashboard({ user, accessToken, onLogout }: DashboardProps) {
 
   const adminFeatureEnabled = canManageCadets || canViewAdmin || canViewSignups || canViewReports || canViewIntegrity || canViewPresentation || canViewTickets;
 
-  // tabCount not currently used; remove to avoid premature reference
-
-  const initialTab = canViewPresentation && userRole === 'presentation'
-    ? 'presentation'
-    : canViewLeaderboards
-      ? 'leaderboards'
-      : canViewRewards
-        ? 'rewards'
-        : canViewTickets
-          ? 'tickets'
-          : 'leaderboards';
+  const initialTab = canViewPresentation && userRole === 'presentation' ? 'presentation' : 'home';
   const [activeTab, setActiveTab] = useState<string>(initialTab);
   const [adminPendingCount, setAdminPendingCount] = useState<number>(0);
   const [ticketsCount, setTicketsCount] = useState<number>(0);
@@ -144,8 +153,9 @@ export function Dashboard({ user, accessToken, onLogout }: DashboardProps) {
 
   // Admin unlock indicator + logo click unlock
   const [adminUnlocked, setAdminUnlocked] = useState<boolean>(
-    typeof window !== 'undefined' && sessionStorage.getItem('adminPinVerified') === 'true'
+    !preview && typeof window !== 'undefined' && sessionStorage.getItem('adminPinVerified') === 'true'
   );
+  const [previewPending, setPreviewPending] = useState(false);
   const [pinDialogOpen, setPinDialogOpen] = useState<boolean>(false);
   const [pinInput, setPinInput] = useState<string>('');
   const [pinError, setPinError] = useState<string>('');
@@ -190,6 +200,7 @@ export function Dashboard({ user, accessToken, onLogout }: DashboardProps) {
       }
       sessionStorage.setItem('adminPinVerified', 'true');
       setAdminUnlocked(true);
+      if (previewPending) startPreview?.();
       setPinDialogOpen(false);
       setPinError('');
       setPinInput('');
@@ -200,9 +211,10 @@ export function Dashboard({ user, accessToken, onLogout }: DashboardProps) {
 
   // Poll open tickets count for Flight Point Leads/Staff to show a badge on the Tickets tab
   useEffect(() => {
-    if (!canViewTickets) return;
+    if (!canViewTickets || !['snco', 'admin', 'staff'].includes(userRole)) return;
     let timer: any;
     const fetchCount = async () => {
+      if (document.hidden) return;
       try {
         const res = await api.getTicketsCount?.();
         if (typeof res?.count === 'number') setTicketsCount(res.count);
@@ -213,13 +225,14 @@ export function Dashboard({ user, accessToken, onLogout }: DashboardProps) {
     fetchCount();
     timer = setInterval(fetchCount, 120000);
     return () => clearInterval(timer);
-  }, [canViewTickets, accessToken]);
+  }, [canViewTickets, accessToken, userRole]);
 
   // Poll integrity check count for Flight Point Leads to show a badge on the Integrity tab
   useEffect(() => {
     if (!canViewIntegrity) return;
     let timer: any;
     const fetchCount = async () => {
+      if (document.hidden) return;
       try {
         const res = await api.getIntegrityCheckCount?.();
         if (typeof res?.count === 'number') setIntegrityCheckCount(res.count);
@@ -232,10 +245,12 @@ export function Dashboard({ user, accessToken, onLogout }: DashboardProps) {
     return () => clearInterval(timer);
   }, [canViewIntegrity, accessToken]);
 
-  // Poll active rewards count for all users to show a badge on the Rewards tab
+  // Only the staff navigation displays a rewards badge.
   useEffect(() => {
+    if (!canViewRewards || userRole === 'cadet') return;
     let timer: any;
     const fetchCount = async () => {
+      if (document.hidden) return;
       try {
         const res = await api.getActiveRewardsCount?.();
         if (typeof res?.count === 'number') setRewardsCount(res.count);
@@ -246,13 +261,14 @@ export function Dashboard({ user, accessToken, onLogout }: DashboardProps) {
     fetchCount();
     timer = setInterval(fetchCount, 120000);
     return () => clearInterval(timer);
-  }, [accessToken]);
+  }, [accessToken, canViewRewards, userRole]);
 
   // Poll recent points count for point givers/SNOs to show a badge on the Points tab
   useEffect(() => {
     if (!canViewPoints) return;
     let timer: any;
     const fetchCount = async () => {
+      if (document.hidden) return;
       try {
         const res = await api.getRecentPointsCount?.();
         if (typeof res?.count === 'number') setPointsCount(res.count);
@@ -273,10 +289,11 @@ export function Dashboard({ user, accessToken, onLogout }: DashboardProps) {
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-sky-50 to-blue-50">
+      <Toaster />
       {/* Header */}
-      <header className="bg-white shadow-md border-b-2 border-primary/20">
+      <header className="flight-header">
         <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8">
-          <div className="flex justify-between items-center min-h-[3.5rem] sm:min-h-[4rem] py-2 gap-2">
+          <div className="flex flex-wrap justify-between items-center min-h-16 sm:min-h-20 py-3 gap-2">
             <div className="flex items-center gap-2 sm:gap-3 flex-shrink-0">
               <img
                 src={`${import.meta.env.BASE_URL}${adminUnlocked ? 'logo-black.jpg' : 'logo.png'}`}
@@ -285,6 +302,7 @@ export function Dashboard({ user, accessToken, onLogout }: DashboardProps) {
                 title={canUseAdminPin ? (adminUnlocked ? 'Click to lock admin' : 'Click to unlock admin') : 'Admin unlock available for Flight Point Leads only'}
                 onClick={() => {
                   if (!canUseAdminPin) return;
+                  setPreviewPending(false);
                   return adminUnlocked ? lockAdmin() : openPinDialog();
                 }}
                 onError={(e) => {
@@ -292,21 +310,30 @@ export function Dashboard({ user, accessToken, onLogout }: DashboardProps) {
                 }}
               />
               <div>
-                <h1 className="text-base sm:text-xl font-bold text-primary">Flight Points</h1>
+                <h1 className="text-base sm:text-xl font-bold tracking-tight text-white">Flight Points</h1>
               </div>
               {/* Admin text indicator removed; logo color indicates unlock state */}
             </div>
-            <div className="flex items-center gap-2 sm:gap-4 min-w-0">
+            {startPreview && canUseAdminPin && ['admin','snco'].includes(userRole) && (
+              <Button variant="outline" size="sm" className="order-last w-full sm:order-none sm:ml-auto sm:w-auto"
+                onClick={() => {
+                  if (adminUnlocked) startPreview();
+                  else { setPreviewPending(true); openPinDialog(); }
+                }}>
+                <Users className="size-4" /> Preview roles
+              </Button>
+            )}
+            <div className="flex items-center gap-1 sm:gap-4 min-w-0">
                 {userRole === 'cadet' && <NotificationCenter accessToken={accessToken} />}
                 {/* Retention cleanup moved to Signups tab (admin only) */}
               <div className="text-right min-w-0">
-                <p className="text-xs sm:text-sm font-medium text-gray-900 truncate">{userName}</p>
-                <p className="text-[10px] sm:text-xs text-gray-500 truncate">{displayRole}</p>
+                <p className="max-w-20 sm:max-w-48 text-xs sm:text-sm font-medium truncate">{userName}</p>
+                <p className="text-[10px] sm:text-xs text-sky-200 truncate">{displayRole}</p>
               </div>
-              <Button variant="outline" size="sm" onClick={onLogout} className="flex-shrink-0 px-2 sm:px-3">
+              {!preview && <Button aria-label="Log out" variant="outline" size="sm" onClick={onLogout} className="flex-shrink-0 px-2 sm:px-3">
                 <LogOut className="size-4 sm:mr-2" />
                 <span className="hidden sm:inline">Logout</span>
-              </Button>
+              </Button>}
             </div>
           </div>
         </div>
@@ -316,11 +343,14 @@ export function Dashboard({ user, accessToken, onLogout }: DashboardProps) {
       <Dialog open={pinDialogOpen} onOpenChange={setPinDialogOpen}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Admin Unlock</DialogTitle>
-            <DialogDescription>Enter your 6-digit authenticator code or long backup code to unlock actions.</DialogDescription>
+            <DialogTitle>{previewPending ? 'Preview roles' : 'Admin unlock'}</DialogTitle>
+            <DialogDescription>{previewPending
+              ? 'Enter your admin code to explore the site with fictional records. You can switch roles during the demo.'
+              : 'Enter your 6 digit authenticator code or long backup code to unlock actions.'}</DialogDescription>
           </DialogHeader>
           <div className="space-y-3">
             <Input
+              type="password" autoComplete="off"
               value={pinInput}
               onChange={(e) => setPinInput(e.target.value.slice(0, 128))}
               placeholder="Authenticator code or backup code"
@@ -337,7 +367,7 @@ export function Dashboard({ user, accessToken, onLogout }: DashboardProps) {
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setPinDialogOpen(false)}>Cancel</Button>
-            <Button onClick={submitPin}>Unlock</Button>
+            <Button onClick={submitPin}>{previewPending ? 'Start demo' : 'Unlock'}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -357,8 +387,8 @@ export function Dashboard({ user, accessToken, onLogout }: DashboardProps) {
             canViewPresentation={canViewPresentation}
             canViewAdmin={canViewAdmin}
             canViewSignups={canViewSignups}
-            canGivePoints={canGivePoints}
-            canMarkAttendance={canMarkAttendance}
+            canGivePoints={canViewPoints && canGivePoints}
+            canMarkAttendance={canViewAttendance && canMarkAttendance}
             canManageCadets={canManageCadets}
             isPresentationRole={userRole === 'presentation'}
             adminPendingCount={adminUnlocked && canViewSignups ? adminPendingCount : 0}
@@ -375,6 +405,8 @@ export function Dashboard({ user, accessToken, onLogout }: DashboardProps) {
       {userRole === 'cadet' && (
         <div className="mt-4 max-w-7xl mx-auto px-3 sm:px-6 lg:px-8">
           <div className="flex flex-wrap justify-center gap-1.5 sm:gap-2 bg-white p-1.5 sm:p-2 rounded-lg shadow-sm border">
+            <Button size="sm" variant={activeTab === 'home' ? 'default' : 'ghost'} onClick={() => setActiveTab('home')}
+              className="px-2 sm:px-3 text-[11px] sm:text-sm"><House className="size-3.5" />Home</Button>
             {canViewLeaderboards && (
             <Button
               variant={activeTab === 'leaderboards' ? 'default' : 'ghost'}
@@ -436,113 +468,121 @@ export function Dashboard({ user, accessToken, onLogout }: DashboardProps) {
 
       {/* Main Content */}
       <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
-        <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v)} className="space-y-6">
-          {canViewLeaderboards && <TabsContent value="leaderboards">
-            <Leaderboards userRole={userRole} />
-          </TabsContent>}
+        <Suspense fallback={<p role="status" className="py-12 text-center text-slate-500">Loading page…</p>}>
+          <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v)} className="space-y-6">
+            {userRole !== 'presentation' && <TabsContent value="home">
+              <Home name={cadetName || userName} role={displayRole} flight={user.user_metadata?.flight}
+                cadet={userRole === 'cadet'} linked={!!cadetName} permissions={effectivePermissions}
+                ticketsCount={['snco', 'admin', 'staff'].includes(userRole) ? ticketsCount : undefined}
+                navigate={setActiveTab} />
+            </TabsContent>}
+            {canViewLeaderboards && <TabsContent value="leaderboards">
+              <Leaderboards canViewAttendanceReports={canViewAttendance || canViewReports || canEditAttendance || canDeleteAttendanceSessions} />
+            </TabsContent>}
 
-          {canViewRewards && <TabsContent value="rewards">
-            <Rewards userRole={userRole} />
-          </TabsContent>}
+            {canViewRewards && <TabsContent value="rewards">
+              <Rewards userRole={userRole} />
+            </TabsContent>}
 
-          {/* Show My Points tab for cadets with cadetName */}
-          {userRole === 'cadet' && cadetName && canViewMyPoints && (
-            <TabsContent value="mypoints">
-              <MyPoints accessToken={accessToken} cadetName={cadetName} />
-            </TabsContent>
-          )}
+            {/* Show My Points tab for cadets with cadetName */}
+            {userRole === 'cadet' && cadetName && canViewMyPoints && (
+              <TabsContent value="mypoints">
+                <MyPoints accessToken={accessToken} cadetName={cadetName} />
+              </TabsContent>
+            )}
 
-          {/* My Attendance for cadets */}
-          {userRole === 'cadet' && cadetName && canViewMyAttendance && (
-            <TabsContent value="myattendance">
-              <MyAttendance cadetName={cadetName} />
-            </TabsContent>
-          )}
+            {/* My Attendance for cadets */}
+            {userRole === 'cadet' && cadetName && canViewMyAttendance && (
+              <TabsContent value="myattendance">
+                <MyAttendance cadetName={cadetName} />
+              </TabsContent>
+            )}
 
-          {/* Cadet tickets */}
-          {userRole === 'cadet' && canViewTickets && (
-            <TabsContent value="tickets">
-              <Tickets accessToken={accessToken} />
-            </TabsContent>
-          )}
+            {/* Cadet tickets */}
+            {!['snco', 'admin', 'staff'].includes(userRole) && canViewTickets && (
+              <TabsContent value="tickets">
+                <Tickets accessToken={accessToken} />
+              </TabsContent>
+            )}
 
-          {canViewPoints && (
-            <TabsContent value="points">
-              <PointsManager
-                userRole={userRole}
-                canEditPoints={canEditPoints}
-                canDeletePoints={canDeletePoints}
-                canViewRecentPoints={canEditPoints || canDeletePoints}
-                canUseAdminPin={canUseAdminPin}
-              />
-            </TabsContent>
-          )}
+            {canViewPoints && (
+              <TabsContent value="points">
+                <PointsManager
+                  userRole={userRole}
+                  canEditPoints={canEditPoints}
+                  canDeletePoints={canDeletePoints}
+                  canViewRecentPoints={canEditPoints || canDeletePoints}
+                  canUseAdminPin={canUseAdminPin}
+                />
+              </TabsContent>
+            )}
 
-          {canViewAttendance && (
-            <TabsContent value="attendance">
-              <AttendanceManager
-                userRole={userRole}
-                canDeleteBulk={canDeleteAttendanceSessions}
-                canViewRecentSessions={canEditAttendance || canDeleteAttendanceSessions}
-                canEditSavedAttendance={canEditAttendance}
-              />
-            </TabsContent>
-          )}
+            {canViewAttendance && (
+              <TabsContent value="attendance">
+                <AttendanceManager
+                  userRole={userRole}
+                  canDeleteBulk={canDeleteAttendanceSessions}
+                  canViewRecentSessions={canEditAttendance || canDeleteAttendanceSessions}
+                  canEditSavedAttendance={canEditAttendance}
+                />
+              </TabsContent>
+            )}
 
-          {adminFeatureEnabled && (
-            <>
-              {canViewCadets && <TabsContent value="cadets">
-                <CadetsManager accessToken={accessToken} />
-              </TabsContent>}
+            {!preview && adminFeatureEnabled && (
+              <>
+                {canViewCadets && <TabsContent value="cadets">
+                  <CadetsManager accessToken={accessToken} />
+                </TabsContent>}
 
-              {canViewReports && <TabsContent value="reports">
-                <ReportsExport accessToken={accessToken} userRole={userRole} />
-              </TabsContent>}
+                {canViewReports && <TabsContent value="reports">
+                  <ReportsExport accessToken={accessToken} userRole={userRole} />
+                </TabsContent>}
 
-              {canViewIntegrity && <TabsContent value="integrity">
-                <div className="space-y-6">
-                  <DataIntegrity accessToken={accessToken} />
-                  <EffectivePermissions />
-                </div>
-              </TabsContent>}
+                {canViewIntegrity && <TabsContent value="integrity">
+                  <div className="space-y-6">
+                    <DataIntegrity accessToken={accessToken} />
+                    <EffectivePermissions />
+                  </div>
+                </TabsContent>}
 
-              {adminUnlocked && canViewAdmin && (
-                <TabsContent value="admin">
-                  <AdminPointGivers accessToken={accessToken} />
-                </TabsContent>
-              )}
+                {adminUnlocked && canViewAdmin && (
+                  <TabsContent value="admin">
+                    <AdminPointGivers accessToken={accessToken} />
+                  </TabsContent>
+                )}
 
-              {/* Admin tickets review (Flight Point Leads/Staff) */}
-              {canViewTickets && <TabsContent value="tickets">
-                <TicketsAdmin accessToken={accessToken} onTicketAction={async () => {
-                  try {
-                    const res = await api.getTicketsCount?.();
-                    if (typeof res?.count === 'number') setTicketsCount(res.count);
-                  } catch (_) {}
-                }} />
-              </TabsContent>}
+                {/* Admin tickets review (Flight Point Leads/Staff) */}
+                {canViewTickets && ['snco', 'admin', 'staff'].includes(userRole) && <TabsContent value="tickets">
+                  <TicketsAdmin accessToken={accessToken} onTicketAction={async () => {
+                    try {
+                      const res = await api.getTicketsCount?.();
+                      if (typeof res?.count === 'number') setTicketsCount(res.count);
+                    } catch (_) {}
+                  }} />
+                </TabsContent>}
 
-              {adminUnlocked && canViewSignups && canManageAccounts && (
-                <TabsContent value="signups">
-                  <AdminSignups accessToken={accessToken} currentUserId={user.id} currentUserRole={userRole} />
-                </TabsContent>
-              )}
+                {adminUnlocked && canViewSignups && canManageAccounts && (
+                  <TabsContent value="signups">
+                    <AdminSignups accessToken={accessToken} currentUserId={user.id} currentUserRole={userRole} />
+                  </TabsContent>
+                )}
 
-              {canViewPresentation && <TabsContent value="presentation">
+                {canViewPresentation && <TabsContent value="presentation">
+                  <PresentationEditor />
+                </TabsContent>}
+              </>
+            )}
+
+            {/* Presentation-only role */}
+            {userRole === 'presentation' && canViewPresentation && (
+              <TabsContent value="presentation">
                 <PresentationEditor />
-              </TabsContent>}
-            </>
-          )}
+              </TabsContent>
+            )}
 
-          {/* Presentation-only role */}
-          {userRole === 'presentation' && canViewPresentation && (
-            <TabsContent value="presentation">
-              <PresentationEditor />
-            </TabsContent>
-          )}
-
-          {/* bottom tab triggers removed; use TopNav above */}
-        </Tabs>
+            {/* bottom tab triggers removed; use TopNav above */}
+          </Tabs>
+        </Suspense>
       </main>
 
       {/* Footer: Privacy Policy moved here to avoid header crowding */}

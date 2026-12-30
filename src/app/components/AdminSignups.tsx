@@ -267,6 +267,7 @@ export default function AdminSignups({ accessToken, currentUserId, currentUserRo
     } catch (e: any) {
       toast.error('Failed to create account: ' + String(e));
     } finally {
+      clearAdminSafeguardToken();
       setCreating(false);
     }
   };
@@ -561,7 +562,7 @@ export default function AdminSignups({ accessToken, currentUserId, currentUserRo
               );
             })()}
 
-            <Button onClick={handleCreateAccount} disabled={!selectedCadetId || creating}>
+            <Button onClick={() => openSafeguardDialog('Create Account', 'Verify your admin access to create this account.', handleCreateAccount)} disabled={!selectedCadetId || creating}>
               {creating ? 'Creating…' : 'Create Account'}
             </Button>
 

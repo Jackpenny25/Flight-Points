@@ -47,6 +47,12 @@ body.mobile-sidebar-open #sidebar-overlay{display:block;}
 .h-status-item .dot.green{background:var(--green);}
 .h-status-item .dot.red{background:var(--red);}
 .h-status-item .dot.yellow{background:var(--yellow);}
+.restart-picker{position:relative;}
+.restart-picker summary{cursor:pointer;}
+.restart-options{position:absolute;right:0;top:calc(100% + 8px);background:var(--bg2);border:1px solid var(--border);box-shadow:0 14px 28px #0005;border-radius:12px;padding:8px;display:grid;gap:5px;min-width:170px;}
+.restart-options button{justify-content:flex-start;}
+.recent-success{background:var(--bg3);border-radius:10px;padding:14px;flex:1;min-width:180px;}
+.recent-success .label{margin-bottom:6px;}
 .header-quick{display:flex;gap:8px;margin-left:auto;align-items:center;flex-wrap:wrap;justify-content:flex-end;}
 .btn{display:inline-flex;align-items:center;gap:6px;padding:7px 12px;border-radius:8px;border:1px solid var(--border2);background:rgba(33,48,65,.92);color:var(--text);cursor:pointer;font-size:12px;font-weight:600;transition:all .15s;white-space:nowrap;box-shadow:0 6px 16px rgba(0,0,0,.12);}
 .btn:hover{background:var(--bg4);border-color:var(--muted2);}
@@ -289,11 +295,16 @@ textarea:focus{border-color:var(--blue);box-shadow:0 0 0 2px rgba(88,166,255,.15
       <div class="h-status-item"><div class="dot" id="hs-db"></div><span id="hs-db-txt">DB</span></div>
     </div>
     <div class="header-quick">
-      <button class="btn small" onclick="quickAction('restart','flight-points')">⟳ Restart API</button>
-      <button class="btn small" onclick="quickAction('restart','flight-points-tunnel')">⟳ Restart Tunnel</button>
-      <button class="btn small" onclick="restartPanelOnly()" title="Restart only the panel service">⟳ Restart Panel</button>
       <button class="btn small" id="btn-check-updates" onclick="checkUpdates()">↑ Check Updates</button>
-      <button class="btn small danger" onclick="restartPanel()" title="Restart panel server + API + tunnel">🔄 Restart All</button>
+      <details class="restart-picker" id="restart-picker">
+        <summary class="btn small">⟳ Restart ▾</summary>
+        <div class="restart-options">
+          <button class="btn small" onclick="quickAction('restart','flight-points')">API only</button>
+          <button class="btn small" onclick="quickAction('restart','flight-points-tunnel')">Tunnel only</button>
+          <button class="btn small" onclick="restartPanelOnly()">Panel only</button>
+          <button class="btn small danger" onclick="restartPanel()">Restart all services</button>
+        </div>
+      </details>
       <button class="btn small danger" onclick="doLogout()">Logout</button>
     </div>
   </div>
@@ -327,7 +338,7 @@ textarea:focus{border-color:var(--blue);box-shadow:0 0 0 2px rgba(88,166,255,.15
       <div class="section active" id="sec-overview">
         <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:20px;">
           <h2 style="font-size:18px;font-weight:700;">Overview</h2>
-          <button class="btn small" onclick="loadOverview()">⟳ Refresh</button>
+          <button class="btn small" onclick="loadOverview(); loadDeployStatus()">⟳ Refresh</button>
         </div>
 
         <!-- Status cards row -->
@@ -364,7 +375,7 @@ textarea:focus{border-color:var(--blue);box-shadow:0 0 0 2px rgba(88,166,255,.15
 
         <!-- Deploy Status -->
         <div class="card">
-          <div class="card-header"><span class="card-title">📦 Deploy Status</span><button class="btn small" onclick="loadDeployStatus()">Refresh</button></div>
+          <div class="card-header"><span class="card-title">Backups and deployments</span><button class="btn small" onclick="loadDeployStatus()">Refresh</button></div>
           <div class="card-body" id="ov-deploy-status"><span class="text-muted">Loading…</span></div>
         </div>
       </div>
@@ -841,6 +852,17 @@ textarea:focus{border-color:var(--blue);box-shadow:0 0 0 2px rgba(88,166,255,.15
 //  Flight-Points Control Panel — Client JS
 // ═══════════════════════════════════════════════════════
 let TOKEN = sessionStorage.getItem('panel_token') || '';
+const restartPicker = document.getElementById('restart-picker');
+document.addEventListener('click', event => {
+  if (!restartPicker.contains(event.target) || event.target.closest('button')) restartPicker.open = false;
+});
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && restartPicker.open) {
+    restartPicker.open = false;
+    restartPicker.querySelector('summary').focus();
+  }
+});
+
 let currentSection = 'overview';
 let liveEventSource = null;
 let currentLogType = null;
@@ -1005,7 +1027,7 @@ async function apiFetch(path, method = 'GET', body = null) {
     if (res.status === 401) {
       // Only trigger logout+reload when there's an active session (token expired).
       // During login TOKEN is empty, so just return the error body for display.
-      if (TOKEN) { doLogout(); return {}; }
+      if (TOKEN && path !== '/api/auth/logout') { doLogout(); return {}; }
       try { return await res.json(); } catch { return {}; }
     }
     return await res.json();
@@ -1374,12 +1396,19 @@ async function loadDeployStatus() {
   const data = await apiFetch('/api/deploy-status');
   const el = document.getElementById('ov-deploy-status');
   if (!data || data.error) { el.innerHTML = '<span class="text-muted">Could not load deploy status</span>'; return; }
-  let html = '';
+  const success = (title, timestamp) => {
+    const label = timestamp ? String(timestamp).replace(/^(\d{4})-(\d{2})-(\d{2}) /, '$3/$2/$1 · ') : 'No confirmed run in recent logs';
+    return `<div class="recent-success"><div class="label">${title}</div><span class="text-sm">${escHtml(label)}</span></div>`;
+  };
+  let html = `<div class="flex gap-12 flex-wrap">
+    ${success('Last successful database backup', data.lastBackup)}
+    ${success('Last successful deployment', data.lastDeploy)}
+  </div><hr class="divider">`;
   if (data.deploy) {
     const d = data.deploy;
     const ok = d.status === 'success';
     html += `<div class="flex gap-12 flex-wrap">`;
-    html += `<div><div class="label">Status</div><span class="badge ${ok?'green':'red'}">${d.status||'—'}</span></div>`;
+    html += `<div><div class="label">Latest deployment attempt</div><span class="badge ${ok?'green':'red'}">${escHtml(d.status||'Unknown')}</span></div>`;
     if (d.commit) html += `<div><div class="label">Commit</div><span class="code text-sm">${escHtml(d.commit)}</span></div>`;
     if (d.timestamp) html += `<div><div class="label">Time</div><span class="text-sm">${escHtml(String(d.timestamp))}</span></div>`;
     if (d.message) html += `<div><div class="label">Message</div><span class="text-sm">${escHtml(d.message)}</span></div>`;
@@ -1445,6 +1474,7 @@ async function svcAction(name, action) {
 }
 
 async function quickAction(action, name) {
+  if (action === 'restart' && !confirm('Restart ' + name + '? This may briefly interrupt active users.')) return;
   toast(`${action[0].toUpperCase()+action.slice(1)}ing ${name}…`, 'info');
   const res = await apiFetch(`/api/services/${name}/${action}`, 'POST');
   toast(res.output || (res.ok ? 'Done' : 'Failed'), res.ok ? 'ok' : 'error');
@@ -1596,45 +1626,36 @@ async function loadLogList() {
         <td><span class="tag">${escHtml(l.type)}</span></td>
         <td class="text-sm">${fmtBytes(l.size)}</td>
         <td class="text-sm text-muted">${new Date(l.modified).toLocaleString()}</td>
-        <td><button class="btn small" onclick="openLog(null,'${escHtml(l.path)}')">View</button></td>
+        <td><button class="btn small" data-log-path="${escHtml(l.path)}">View</button></td>
       </tr>`).join('')
     : '<tr><td colspan="5" class="text-muted" style="padding:16px;">No log files found</td></tr>';
+  for (const button of tbody.querySelectorAll('[data-log-path]')) {
+    button.addEventListener('click', () => openLog(null, button.dataset.logPath));
+  }
 }
 
 async function openLog(type, filePath) {
   stopLiveTail();
-  currentLogType = type || 'custom';
+  currentLogType = type;
+  selectedLogFile = filePath || null;
   const el = document.getElementById('log-content');
   const label = document.getElementById('log-path-label');
   el.textContent = 'Loading…';
 
-  const url = type ? `/api/logs/${type}` : null;
-  if (!url && !filePath) return;
-
-  let data;
-  if (url) {
-    data = await apiFetch(url);
-  } else {
-    // For direct file paths we use the list API to get the type
-    const sel = document.getElementById('log-file-select');
-    const matchedOpt = Array.from(sel.options).find(o => o.value === filePath);
-    const t = matchedOpt?.dataset?.type;
-    if (t && t !== 'custom') {
-      data = await apiFetch(`/api/logs/${t}`);
-      currentLogType = t;
-    } else {
-      el.textContent = '(Cannot view this log via panel — no type mapping found)';
-      return;
-    }
+  if (!type && !filePath) {
+    label.textContent = '';
+    el.textContent = 'Select a log file.';
+    return;
   }
-
-  label.textContent = data?.path || type || '?';
-  el.textContent = data?.content || '(empty)';
+  const url = filePath ? `/api/logs/server?file=${encodeURIComponent(filePath)}` : `/api/logs/${type}`;
+  const data = await apiFetch(url);
+  label.textContent = data?.path || filePath || type;
+  el.textContent = data?.error || data?.content || '(empty)';
   el.scrollTop = el.scrollHeight;
 }
 
 function refreshCurrentLog() {
-  if (currentLogType) openLog(currentLogType);
+  if (currentLogType || selectedLogFile) openLog(currentLogType, selectedLogFile);
 }
 
 async function clearCurrentLog() {
@@ -1648,6 +1669,7 @@ async function clearCurrentLog() {
 }
 
 let liveSource = null;
+let selectedLogFile = null;
 function toggleLiveTail() {
   const btn = document.getElementById('btn-live-toggle');
   const ind = document.getElementById('live-indicator');
@@ -1663,26 +1685,42 @@ function toggleLiveTail() {
   }
 }
 
-function startLiveTail(type) {
+async function startLiveTail(type) {
   stopLiveTail();
   const el = document.getElementById('log-content');
-  liveSource = new EventSource(`/api/logs/${type}/stream?token=${TOKEN}`);
-  liveSource.onmessage = e => {
-    try {
-      const msg = JSON.parse(e.data);
-      if (msg.type === 'init') { el.textContent = msg.content; }
-      else if (msg.type === 'append' && msg.lines) {
-        const lines = msg.lines.filter(Boolean);
-        if (lines.length) { el.textContent += '\n' + lines.join('\n'); }
+  const controller = new AbortController();
+  liveSource = controller;
+  try {
+    const response = await fetch(`/api/logs/${encodeURIComponent(type)}/stream`, {
+      headers: { 'X-Panel-Token': TOKEN },
+      signal: controller.signal
+    });
+    if (!response.ok || !response.body) throw new Error('Could not open log stream');
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = '';
+    while (liveSource === controller) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += value;
+      const messages = buffer.split('\n\n');
+      buffer = messages.pop();
+      for (const message of messages) {
+        if (!message.startsWith('data: ')) continue;
+        const data = JSON.parse(message.slice(6));
+        if (data.type === 'init') el.textContent = data.content;
+        if (data.type === 'append' && data.lines) el.textContent += '\n' + data.lines.filter(Boolean).join('\n');
       }
       el.scrollTop = el.scrollHeight;
-    } catch { el.textContent += '\n' + e.data; }
-  };
-  liveSource.onerror = () => { stopLiveTail(); toast('Live tail disconnected', 'error'); };
+    }
+  } catch {
+    if (!controller.signal.aborted) toast('Live tail disconnected', 'error');
+  } finally {
+    if (liveSource === controller) stopLiveTail();
+  }
 }
 
 function stopLiveTail() {
-  if (liveSource) { liveSource.close(); liveSource = null; }
+  if (liveSource) { liveSource.abort(); liveSource = null; }
   const btn = document.getElementById('btn-live-toggle');
   const ind = document.getElementById('live-indicator');
   if (btn) btn.textContent = '▶ Go Live';
@@ -2006,10 +2044,10 @@ async function loadTaskControls() {
       task.Error ? `Error: ${task.Error}` : null,
     ].filter(Boolean);
     return renderActionCard(
-      task.TaskName || task.Key,
+      task.TaskName || task.Name || task.Key,
       detailParts.join(' '),
       `Next Run: ${task.NextRunTime || 'Unknown'}`,
-      [
+      ['NotFound', 'Unknown'].includes(state) ? [] : [
         { label: 'Run', action: `runTaskAction('${task.Key}','run')`, tone: 'primary' },
         { label: 'Stop', action: `runTaskAction('${task.Key}','stop')`, tone: 'danger' },
         { label: task.Enabled ? 'Disable' : 'Enable', action: `runTaskAction('${task.Key}','${task.Enabled ? 'disable' : 'enable'}')` }

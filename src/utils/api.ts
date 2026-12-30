@@ -2,7 +2,7 @@
 import { getToken, logout } from './auth';
 import { getAdminSafeguardToken } from './adminSafeguard';
 
-const API_URL = import.meta.env.VITE_API_URL || 'https://flightpoints.uk/api';
+const API_URL = import.meta.env.VITE_API_URL || '/api';
 
 async function parseJsonSafe(response: Response) {
   const text = await response.text();
@@ -22,7 +22,7 @@ async function fetchWithAuth(url: string, options: RequestInit = {}) {
   const headers = {
     ...(options.headers || {}),
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    'Content-Type': 'application/json',
+    ...(options.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
   };
   const response = await fetch(`${API_URL}${url}`, { ...options, headers });
 
@@ -68,9 +68,10 @@ export const api = {
   deletePoint: (id: string) => fetchWithAuth(`/data/points/${id}`, { method: 'DELETE' }).then(r => r.json()),
 
   // Attendance
+  getMyAttendance: () => fetchWithAuth('/my-attendance').then(parseJsonSafe),
   getAttendance: () => fetchWithAuth('/data/attendance', { method: 'GET' }).then(r => r.json()),
   createAttendance: (data: Partial<Attendance>) => fetchWithAuth('/data/attendance', { method: 'POST', body: JSON.stringify(data) }).then(r => r.json()),
-  createBulkAttendance: (data: { entries: any[]; date: string; flightFilter: string }) => fetchWithAuth('/attendance/bulk', { method: 'POST', body: JSON.stringify(data) }).then(r => r.json()),
+  createBulkAttendance: (data: { entries: any[]; date: string; flightFilter: string; requestId: string }) => fetchWithAuth('/attendance/bulk', { method: 'POST', body: JSON.stringify(data) }).then(r => r.json()),
   getAttendanceBulks: () => fetchWithAuth('/attendance/bulks', { method: 'GET' }).then(r => r.json()),
   getAttendanceBulkRecords: (id: string) => fetchWithAuth(`/attendance/bulk/${id}/records`, { method: 'GET' }).then(r => r.json()),
   updateAttendanceStatus: (id: string, status: 'present' | 'absent') => fetchWithAuth(`/attendance/${id}/status`, { method: 'PUT', body: JSON.stringify({ status }) }).then(r => r.json()),
@@ -97,7 +98,11 @@ export const api = {
   moderateRewardSuggestion: (id: string, action: 'approve' | 'reject') => fetchWithAuth(`/reward-suggestions/${id}/moderate`, { method: 'PUT', body: JSON.stringify({ action }) }).then(r => r.json()),
 
   // Other endpoints
-  getLeaderboards: () => fetchWithAuth('/leaderboards', { method: 'GET' }).then(r => r.json()),
+  getHome: () => fetchWithAuth('/home').then(parseJsonSafe),
+  getLeaderboards: (range: { start?: string; end?: string } = {}) => {
+    const params = new URLSearchParams(range);
+    return fetchWithAuth('/leaderboards' + (params.size ? '?' + params : '')).then(parseJsonSafe);
+  },
   getPresentationStats: () => fetchWithAuth('/presentation-stats', { method: 'GET' }).then(r => r.json()),
   getReports: () => fetchWithAuth('/reports', { method: 'GET' }).then(r => r.json()),
   runIntegrityCheck: () => fetchWithAuth('/integrity-check', { method: 'GET' }).then(r => r.json()),
@@ -108,17 +113,21 @@ export const api = {
   
   // Tickets
   getTickets: () => fetchWithAuth('/tickets', { method: 'GET' }).then(r => r.json()),
-  createTicket: (data: any) => fetchWithAuth('/tickets', { method: 'POST', body: JSON.stringify(data) }).then(r => r.json()),
+  createTicket: (data: FormData) => fetchWithAuth('/tickets', { method: 'POST', body: data }).then(parseJsonSafe),
   updateTicket: (id: string, data: any) => fetchWithAuth(`/tickets/${id}`, { method: 'PUT', body: JSON.stringify(data) }).then(r => r.json()),
   deleteTicket: (id: string) => fetchWithAuth(`/tickets/${id}`, { method: 'DELETE' }).then(r => r.json()),
-  uploadTicketEvidence: (formData: FormData) => {
-    const token = getToken();
-    return fetch(`${API_URL}/upload/ticket-evidence`, {
-      method: 'POST',
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-      body: formData,
-    }).then(r => r.json());
+  downloadTicketEvidence: async (id: string) => {
+    const response = await fetchWithAuth(`/tickets/${encodeURIComponent(id)}/evidence`);
+    if (!response.ok) throw new Error('Evidence file unavailable');
+    const url = URL.createObjectURL(await response.blob());
+    const link = document.createElement('a');
+    const filename = response.headers.get('Content-Disposition')?.match(/filename="([^"]+)"/)?.[1];
+    link.href = url;
+    link.download = filename || 'ticket-evidence';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   },
+
   getTicketsCount: () => fetchWithAuth('/tickets/count', { method: 'GET' }).then(r => r.json()),
   getIntegrityCheckCount: () => fetchWithAuth('/integrity-check/count', { method: 'GET' }).then(r => r.json()),
   getActiveRewardsCount: () => fetchWithAuth('/rewards/active-count', { method: 'GET' }).then(r => r.json()),
@@ -130,7 +139,7 @@ export const api = {
   markAllNotificationsRead: () => fetchWithAuth('/notifications/read-all', { method: 'POST' }).then(r => r.json()),
   
   // User's own points
-  getMyPoints: (cadetName: string) => fetchWithAuth(`/my-points?name=${encodeURIComponent(cadetName)}`, { method: 'GET' }).then(r => r.json()),
+  getMyPoints: () => fetchWithAuth('/my-points').then(parseJsonSafe),
   
   // Auth helpers
   lookupEmail: (username: string) => fetch(`${API_URL}/auth/lookup-email`, {
@@ -150,7 +159,7 @@ export const api = {
   deleteUser: (userId: string) =>
     fetchWithAdminSafeguard(`/auth/users/${encodeURIComponent(userId)}`, { method: 'DELETE' }).then(parseJsonSafe),
   createAccount: (data: { cadetId: string; role?: string }) =>
-    fetchWithAuth('/admin/create-account', { method: 'POST', body: JSON.stringify(data) }).then(parseJsonSafe),
+    fetchWithAdminSafeguard('/admin/create-account', { method: 'POST', body: JSON.stringify(data) }).then(parseJsonSafe),
   resetAccountPassword: (userId: string) =>
     fetchWithAdminSafeguard('/admin/reset-account-password', { method: 'POST', body: JSON.stringify({ userId }) }).then(parseJsonSafe),
   

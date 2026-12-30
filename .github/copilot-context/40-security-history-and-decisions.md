@@ -38,7 +38,7 @@
 - `npm audit --omit=dev` was reduced to zero production vulnerabilities after the dependency upgrade pass.
 - `/api/auth/lookup-email` was changed to return a normalized fallback shape rather than a distinct not-found response, reducing username enumeration value.
 - PostgreSQL SSL handling in `server/db.ts` now distinguishes between compatibility mode (`PGSSLMODE=require`) and certificate-verifying modes (`verify-ca` / `verify-full`).
-- Remaining open security concern: uploaded evidence files are still served from a public static path and may need an authenticated download model later.
+- Ticket evidence originally used a public static path. The current working tree moves downloads behind ticket access checks and retires the static route.
 
 ## Analytics CSP exception
 - Cloudflare Insights was explicitly allowed with a narrow script source and hash-based inline allowance rather than reopening broad inline script execution.
