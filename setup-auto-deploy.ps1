@@ -1,5 +1,5 @@
 # setup-auto-deploy.ps1 — Registers the auto-deploy script as a Windows Scheduled Task
-# and creates a desktop shortcut to restart it after hibernation.
+# and creates a desktop shortcut to restart it after a manual stop.
 # Must be run as Administrator on the server.
 
 $ErrorActionPreference = "Stop"
@@ -26,7 +26,6 @@ Write-Host ""
 Write-Host "Adaptive polling schedule:" -ForegroundColor DarkCyan
 Write-Host "  After commit : 30s for 30min, then 1min for 30min, then 2min"
 Write-Host "  After 7 days : every 1 hour (idle)"
-Write-Host "  After 30 days: stop entirely (hibernate)"
 Write-Host ""
 
 # Remove existing task if present
@@ -65,7 +64,7 @@ Register-ScheduledTask `
     -Trigger $trigger `
     -Settings $settings `
     -Principal $principal `
-    -Description "Adaptive auto-deploy for Flight-Points. Checks for commits with burst/cooldown/normal/idle/hibernate modes." `
+    -Description "Adaptive auto-deploy for Flight-Points. Checks for commits with burst/cooldown/normal/idle modes." `
     -Force
 
 Write-Host ""
@@ -87,7 +86,7 @@ $shortcutPath = Join-Path $desktopPath "Restart Flight-Points Deploy.lnk"
 $restartScriptPath = Join-Path $ProjectDir "restart-auto-deploy.ps1"
 $restartScriptContent = @"
 # restart-auto-deploy.ps1 — Restarts the auto-deploy scheduled task.
-# Double-click the desktop shortcut to run this after hibernation.
+# Double-click the desktop shortcut to run this after a manual stop.
 
 `$TaskName = "FlightPoints-AutoDeploy"
 
@@ -128,7 +127,7 @@ $shortcut = $shell.CreateShortcut($shortcutPath)
 $shortcut.TargetPath = "powershell.exe"
 $shortcut.Arguments = "-ExecutionPolicy Bypass -File `"$restartScriptPath`""
 $shortcut.WorkingDirectory = $ProjectDir
-$shortcut.Description = "Restart Flight-Points Auto-Deploy (after hibernation or manual stop)"
+$shortcut.Description = "Restart Flight-Points Auto-Deploy (after a manual stop)"
 $shortcut.Save()
 
 Write-Host "  Desktop shortcut created: $shortcutPath" -ForegroundColor Green
@@ -151,8 +150,7 @@ Write-Host "The system will:" -ForegroundColor Cyan
 Write-Host "  1. Start automatically at system boot"
 Write-Host "  2. After a commit: check every 30s (30min), then 1min (30min), then 2min"
 Write-Host "  3. After 7 days idle: slow to hourly checks"
-Write-Host "  4. After 30 days idle: stop entirely (hibernate)"
-Write-Host "  5. Double-click 'Restart Flight-Points Deploy' to restart after hibernation"
+Write-Host "  4. Double-click 'Restart Flight-Points Deploy' to restart after a manual stop"
 Write-Host "  6. Double-click 'Deploy Monitor' to watch live commit/deploy status"
 Write-Host "  7. Log all activity to: $ProjectDir\auto-deploy.log"
 Write-Host ""

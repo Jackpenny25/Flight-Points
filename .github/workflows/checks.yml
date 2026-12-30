@@ -1,0 +1,25 @@
+name: Flight Points checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci --include=dev
+      - run: npm run test:security
+      - run: npx --no-install tsc --noEmit --incremental false
+      - run: npm run publish:site
+      - run: npm audit --audit-level=high

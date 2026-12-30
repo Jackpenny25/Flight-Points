@@ -22,3 +22,5 @@ auto-deploy.log
 data/admin-backup-code.txt
 *.tsbuildinfo
 data/uploads/
+
+.publish-*/

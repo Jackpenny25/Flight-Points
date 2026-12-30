@@ -482,7 +482,7 @@ textarea:focus{border-color:var(--blue);box-shadow:0 0 0 2px rgba(88,166,255,.15
               <button class="btn" onclick="runOp('deploy-audit','Running npm audit…')">🛡️ Audit</button>
               <button class="btn primary" onclick="confirmOp('deploy-run','This will run the full auto-deploy pipeline (git pull → install → build → restart). Continue?','Full Deploy')">🚀 Full Deploy</button>
             </div>
-            <div style="font-size:11px;color:var(--muted);">Full Deploy = git pull → npm install → npm run build → restart API service</div>
+            <div style="font-size:11px;color:var(--muted);">Full Deploy = pull, install build tools, check types and permissions, build, restart API and verify health</div>
           </div>
         </div>
 
@@ -671,9 +671,9 @@ textarea:focus{border-color:var(--blue);box-shadow:0 0 0 2px rgba(88,166,255,.15
           <div class="card-header"><span class="card-title">💾 Database Backup</span></div>
           <div class="card-body">
             <div class="flex gap-8 mb-8">
-              <button class="btn primary" onclick="confirmOp('db-backup','Run a database backup now using server-backup.ps1?','Database Backup')">▶ Run Backup Now</button>
+              <button class="btn primary" onclick="confirmOp('db-backup','Back up PostgreSQL and uploaded ticket evidence now?','Database Backup')">▶ Run Backup Now</button>
             </div>
-            <div style="font-size:12px;color:var(--muted);">Backups are stored in the configured backup directory. Runs PostgreSQL pg_dump.</div>
+            <div style="font-size:12px;color:var(--muted);">Look for a dump, ZIP and manifest with the same timestamp. The manifest is written last after verification.</div>
           </div>
         </div>
 

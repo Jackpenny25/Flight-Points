@@ -1,4 +1,4 @@
-# auto-deploy.ps1 — Periodically checks for new commits and deploys if needed.
+# auto-deploy.ps1 - Periodically checks for new commits and deploys if needed.
 # Designed to run as a Scheduled Task with admin privileges.
 #
 # Adaptive polling schedule:
@@ -7,10 +7,6 @@
 #     - Every 1 minute for the next 30 minutes (heightened cooldown)
 #     - Then back to normal (every 2 minutes)
 #   If no commit for 1 week:  every 1 hour (idle mode)
-#   If no commit for 1 month: stop entirely (hibernated)
-#   On restart after hibernation: resume normal schedule
-#
-# A desktop shortcut is created by setup-auto-deploy.ps1 to restart if hibernated.
 
 param(
     [switch]$RunOnce
@@ -28,15 +24,14 @@ $MutexName = "Global\FlightPoints-AutoDeploy"
 $script:SingleInstanceMutex = $null
 
 # --- Timing constants (in seconds) ---
-$BURST_INTERVAL     = 30        # 30 seconds — first 30 min after commit
-$COOLDOWN_INTERVAL  = 60        # 1 minute  — next 30 min after burst
-$NORMAL_INTERVAL    = 120       # 2 minutes — standard polling
-$IDLE_INTERVAL      = 3600      # 1 hour    — no commit for 1 week
+$BURST_INTERVAL     = 30        # 30 seconds - first 30 min after commit
+$COOLDOWN_INTERVAL  = 60        # 1 minute  - next 30 min after burst
+$NORMAL_INTERVAL    = 120       # 2 minutes - standard polling
+$IDLE_INTERVAL      = 3600      # 1 hour    - no commit for 1 week
 
 $BURST_DURATION     = 1800      # 30 minutes in seconds
 $COOLDOWN_DURATION  = 1800      # 30 minutes in seconds
 $IDLE_THRESHOLD     = 604800    # 1 week in seconds
-$HIBERNATE_THRESHOLD = 2592000  # 30 days in seconds
 
 # --- State ---
 $script:LastCommitTime = Get-Date
@@ -120,21 +115,8 @@ function Resolve-GitIndexLock {
         return $true
     }
 
-    $gitProcesses = Get-Process -Name git,git-remote-http,git-remote-https,git-lfs -ErrorAction SilentlyContinue
-    if ($gitProcesses) {
-        Write-Log "Git lock exists and another git process is running. Skipping this cycle to avoid corruption."
-        return $false
-    }
-
-    try {
-        Remove-Item -Path $indexLockPath -Force
-        Write-Log "Removed stale git lock file: $indexLockPath"
-        return $true
-    }
-    catch {
-        Write-Log "Failed to remove stale git lock file: $_"
-        return $false
-    }
+    Write-Log "Git index is locked. Waiting for the next check."
+    return $false
 }
 
 function Test-TcpPort {
@@ -180,15 +162,6 @@ function Get-CurrentInterval {
     $now = Get-Date
     $secsSinceCommit = ($now - $script:LastCommitTime).TotalSeconds
 
-    # Check for hibernate (1 month without commit)
-    if ($secsSinceCommit -ge $HIBERNATE_THRESHOLD) {
-        if ($script:Mode -ne "hibernate") {
-            $script:Mode = "hibernate"
-            Write-Log "MODE -> HIBERNATE (no commits for 30 days). Stopping auto-deploy."
-            Write-Log "Double-click the desktop shortcut 'Restart Flight-Points Deploy' to resume."
-        }
-        return -1  # signal to stop
-    }
 
     # Check for idle (1 week without commit)
     if ($secsSinceCommit -ge $IDLE_THRESHOLD) {
@@ -337,7 +310,22 @@ This is an automated message from the Flight-Points deployment system.
     }
 }
 
+$PendingDeploy = Join-Path $ProjectDir '.git\flight-points-pending'
 function Invoke-Deploy {
+    $script:DeploySucceeded = $false
+    $lock = [System.Threading.Mutex]::new($false, 'Global\FlightPoints-DeployWork')
+    $held = $false
+    try {
+        try { $held = $lock.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $held = $true }
+        if (-not $held) { Write-Log 'Another deployment is in progress.'; return }
+        Invoke-DeployWork
+    } finally {
+        if ($held) { $lock.ReleaseMutex() }
+        $lock.Dispose()
+    }
+}
+
+function Invoke-DeployWork {
     Write-Log "=== Starting deployment ==="
 
     Push-Location $ProjectDir
@@ -347,44 +335,24 @@ function Invoke-Deploy {
             return
         }
 
-        # Prevent commits from this device
-        & git config --local core.hooksPath /dev/null 2>&1 | Out-Null
-
         # Capture current commit for rollback
         $previousCommit = (& git rev-parse HEAD 2>&1).Trim()
         Write-Log "Previous commit: $previousCommit"
 
-        # Reset any local changes
-        $resetOutput = & git reset --hard 2>&1
-        $resetExit = $LASTEXITCODE
-        $resetOutput | ForEach-Object { Write-Log "  git reset: $_" }
-        if ($resetExit -ne 0) {
-            throw "git reset failed with exit code $resetExit"
+        # Keep the current site and server files intact. Git refuses conflicting edits.
+        if ((& git branch --show-current) -ne $Branch) { throw "Expected branch $Branch" }
+        $pullOutput = & git pull --ff-only origin $Branch 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            $pullOutput | ForEach-Object { Write-Log "  git pull: $_" }
+            throw "Fast-forward pull failed. Review any server edits before retrying."
         }
+        if ((& git rev-parse HEAD) -ne (& git rev-parse FETCH_HEAD)) { throw "Server branch differs from origin" }
 
-        $cleanOutput = & git clean -fd 2>&1
-        $cleanExit = $LASTEXITCODE
-        $cleanOutput | ForEach-Object { Write-Log "  git clean: $_" }
-        if ($cleanExit -ne 0) {
-            throw "git clean failed with exit code $cleanExit"
-        }
-
-        if (-not (Resolve-GitIndexLock)) {
-            Write-Log "Deployment skipped due to active/stale git lock before pull."
-            return
-        }
-
-        # Pull latest
-        $pullOutput = & git pull --no-rebase 2>&1
-        $pullExit = $LASTEXITCODE
-        $pullOutput | ForEach-Object { Write-Log "  git pull: $_" }
-        if ($pullExit -ne 0) {
-            throw "git pull failed with exit code $pullExit"
-        }
-
+        $targetCommit = (& git rev-parse HEAD).Trim()
+        Set-Content -LiteralPath $PendingDeploy -Value $targetCommit -ErrorAction Stop
         # Install dependencies
         Write-Log "Running npm install..."
-        $installOutput = & npm install --no-fund --no-audit 2>&1
+        $installOutput = & npm.cmd install --include=dev --no-save --no-fund --no-audit 2>&1
         $installExit = $LASTEXITCODE
         $installOutput | Select-Object -Last 5 | ForEach-Object { Write-Log "  npm: $_" }
         if ($installExit -ne 0) {
@@ -393,43 +361,48 @@ function Invoke-Deploy {
 
         # Pre-deploy check: TypeScript compilation
         Write-Log "Running pre-deploy TypeScript check..."
-        $tscOutput = & npx tsc --noEmit 2>&1
+        $tscOutput = & .\node_modules\.bin\tsc.cmd --noEmit --incremental false 2>&1
         $tscExit = $LASTEXITCODE
         $tscOutput | Select-Object -Last 10 | ForEach-Object { Write-Log "  tsc: $_" }
         if ($tscExit -ne 0) {
             throw "Pre-deploy TypeScript check failed (exit code $tscExit). Aborting deployment."
         }
+        & npm.cmd run test:security 2>&1 | ForEach-Object { Write-Log "  test: $_" }
+        if ($LASTEXITCODE -ne 0) { throw "Security regression tests failed" }
         Write-Log "Pre-deploy checks passed."
 
         # Build
         Write-Log "Running npm build..."
-        $buildOutput = & npm run build 2>&1
+        $buildOutput = & npm.cmd run publish:site 2>&1
         $buildExit = $LASTEXITCODE
         $buildOutput | Select-Object -Last 5 | ForEach-Object { Write-Log "  build: $_" }
         if ($buildExit -ne 0) {
             throw "npm run build failed with exit code $buildExit"
         }
 
-        # Restart service if it exists
+        $restartFailed = $false
         $svc = Get-Service -Name "flight-points" -ErrorAction SilentlyContinue
         if ($svc) {
             Write-Log "Restarting flight-points service..."
-            Stop-Service -Name "flight-points" -Force -ErrorAction SilentlyContinue
-            Start-Sleep -Seconds 2
-            Start-Service -Name "flight-points" -ErrorAction SilentlyContinue
-            if (Wait-OriginServiceReady -Port 3001 -TimeoutSeconds 45) {
+            try {
+                Restart-Service -Name 'flight-points' -ErrorAction Stop
+            } catch {
+                Write-Log "Restart failed. Checking whether rollback is needed."
+                $restartFailed = $true
+            }
+            if (-not $restartFailed -and (Wait-OriginServiceReady -Port 3001 -TimeoutSeconds 45)) {
                 Write-Log "Service restarted and origin is reachable on port 3001."
             } else {
-                throw "Service restarted but origin port 3001 is not reachable in time"
+                Write-Log "Origin is slow to start. Checking health before rollback."
             }
         } else {
-            Write-Log "Service 'flight-points' not found. Skipping restart."
+            throw "API service not found"
         }
 
         # Post-deploy smoke test: hit health endpoint
         Write-Log "Running post-deploy smoke test..."
         $smokeTestPassed = $false
-        for ($attempt = 1; $attempt -le 3; $attempt++) {
+        for ($attempt = 1; -not $restartFailed -and $attempt -le 3; $attempt++) {
             try {
                 $healthResponse = Invoke-RestMethod -Uri "http://localhost:3001/api/health" -TimeoutSec 10 -ErrorAction Stop
                 if ($healthResponse.status -eq "healthy") {
@@ -446,21 +419,21 @@ function Invoke-Deploy {
         }
 
         if (-not $smokeTestPassed) {
-            Write-Log "=== SMOKE TEST FAILED — initiating rollback to $previousCommit ==="
+            Write-Log "=== SMOKE TEST FAILED - initiating rollback to $previousCommit ==="
             try {
-                & git reset --hard $previousCommit 2>&1 | ForEach-Object { Write-Log "  rollback git: $_" }
-                & npm install --no-fund --no-audit 2>&1 | Out-Null
-                & npm run build 2>&1 | Out-Null
-                $svc = Get-Service -Name "flight-points" -ErrorAction SilentlyContinue
-                if ($svc) {
-                    Stop-Service -Name "flight-points" -Force -ErrorAction SilentlyContinue
-                    Start-Sleep -Seconds 2
-                    Start-Service -Name "flight-points" -ErrorAction SilentlyContinue
-                    Start-Sleep -Seconds 5
-                }
-                Write-Log "Rollback to $previousCommit completed."
+                if ($previousCommit -eq (& git rev-parse HEAD)) { throw "No earlier commit available in this run" }
+                & git reset --keep $previousCommit 2>&1 | ForEach-Object { Write-Log "  rollback git: $_" }
+                if ($LASTEXITCODE -ne 0) { throw "Rollback blocked by local edits" }
+                & npm.cmd install --include=dev --no-save --no-fund --no-audit 2>&1 | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw "Rollback install failed" }
+                & npm.cmd run build 2>&1 | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw "Rollback build failed" }
+                Restart-Service -Name 'flight-points' -ErrorAction Stop
+                if (-not (Wait-OriginServiceReady -Port 3001 -TimeoutSeconds 45)) { throw "Previous service did not start" }
+                $health = Invoke-RestMethod 'http://localhost:3001/api/health' -TimeoutSec 10 -ErrorAction Stop
+                if ($health.status -ne 'healthy') { throw "Rollback health check failed" }
             } catch {
-                Write-Log "ERROR during rollback: $_"
+                throw "Deployment and rollback failed. Review the server: $_"
             }
             throw "Post-deploy smoke test failed. Rolled back to commit $previousCommit."
         }
@@ -468,6 +441,8 @@ function Invoke-Deploy {
         # Get current commit hash for status report
         $currentCommit = (& git rev-parse --short HEAD 2>&1).Trim()
 
+        Remove-Item -LiteralPath $PendingDeploy -ErrorAction Stop
+        $script:DeploySucceeded = $true
         Write-Log "=== Deployment complete ==="
         Write-DeployStatus -Status 'success' -Message 'Deployment completed successfully' -Commit $currentCommit
     }
@@ -491,10 +466,21 @@ function Test-NewCommits {
 
         # Fetch latest from remote
         & git fetch origin $Branch 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Git fetch failed" }
 
         $localHash = (& git rev-parse HEAD 2>&1).Trim()
         $remoteHash = (& git rev-parse "origin/$Branch" 2>&1).Trim()
 
+        if (Test-Path -LiteralPath $PendingDeploy) {
+            # Retry failed deployments without restarting the service on every poll.
+            $pending = Get-Item -LiteralPath $PendingDeploy
+            if ((Get-Content -LiteralPath $PendingDeploy -TotalCount 1) -eq $remoteHash -and
+                $pending.LastWriteTime -gt (Get-Date).AddMinutes(-30)) {
+                Write-Log "Deployment pending. Automatic retries are spaced 30 minutes apart."
+                return $false
+            }
+            return $true
+        }
         if ($localHash -ne $remoteHash) {
             Write-Log "New commits detected (local: $($localHash.Substring(0,7)) -> remote: $($remoteHash.Substring(0,7)))"
             return $true
@@ -516,8 +502,15 @@ Write-Log "Auto-deploy started with adaptive polling."
 Write-Log "  Project : $ProjectDir"
 Write-Log "  Branch  : $Branch"
 Write-Log "  Schedule: burst(30s/30min) -> cooldown(1min/30min) -> normal(2min)"
-Write-Log "            idle after 7 days (1hr), hibernate after 30 days (stop)"
+Write-Log "            idle after 7 days (1hr) indefinitely"
 Write-Log "============================================"
+
+# A manual rebuild must also work after Pull, while the watcher is sleeping.
+if ($RunOnce) {
+    Invoke-Deploy
+    if (-not $script:DeploySucceeded) { exit 1 }
+    exit 0
+}
 
 if (-not (Acquire-SingleInstance)) {
     exit 0
@@ -528,14 +521,9 @@ if (Test-NewCommits) {
     Invoke-Deploy
     Enter-HeightenedMode
 } else {
-    Write-Log "No new commits. Up to date. Starting in NORMAL mode."
+    Write-Log "No immediate deployment. Starting in NORMAL mode."
 }
 
-if ($RunOnce) {
-    Write-Log "RunOnce flag set. Exiting."
-    Release-SingleInstance
-    exit 0
-}
 
 # Continuous loop with adaptive intervals
 $script:CheckCount = 0
@@ -543,13 +531,6 @@ $script:LastHeartbeat = Get-Date
 
 while ($true) {
     $interval = Get-CurrentInterval
-
-    # Hibernate: stop the script
-    if ($interval -lt 0) {
-        Write-Log "Auto-deploy hibernated. Exiting process."
-        Release-SingleInstance
-        exit 0
-    }
 
     Start-Sleep -Seconds $interval
 

@@ -1,8 +1,6 @@
-name: Auto Deploy to Windows Server
+name: Manual legacy PM2 deployment
 
 on:
-  push:
-    branches: [ main ]
   workflow_dispatch:
 
 jobs:
@@ -22,7 +20,10 @@ jobs:
       - name: Install & Build
         shell: powershell
         run: |
-          npm ci
+          npm ci --include=dev
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm run test:security
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           npm run build
         env:
           VITE_BASE: /Flight-Points/

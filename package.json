@@ -5,6 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "test:security": "node --import tsx --test tests/security.test.mjs",
+    "publish:site": "node scripts/publish.mjs",
+    "retention:report": "node --import tsx scripts/retention-report.mjs",
     "build": "vite build",
     "preview": "vite preview",
     "server": "tsx watch server/server.ts",

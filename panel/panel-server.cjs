@@ -159,13 +159,14 @@ const COMMAND_LIBRARY = [
     title: 'Deploy and Git',
     description: 'Run common deploy checks and repository commands.',
     commands: [
-      { id: 'git-branch', name: 'Current Branch + Last Commit', shell: 'powershell', command: `${cmd('git', 'rev-parse --abbrev-ref HEAD')} ; ${cmd('git', 'log -1 --oneline')}`, tags: ['git'] },
-      { id: 'git-status', name: 'Git Status (short)', shell: 'powershell', command: cmd('git', 'status --short --branch'), tags: ['git'] },
-      { id: 'git-fetch', name: 'Git Fetch Prune Origin', shell: 'powershell', command: cmd('git', 'fetch --prune origin'), tags: ['git', 'deploy'] },
-      { id: 'git-pull-main', name: 'Git Pull main (ff-only)', shell: 'powershell', command: cmd('git', 'pull --ff-only origin main'), tags: ['git', 'deploy'] },
-      { id: 'npm-install', name: 'npm install', shell: 'powershell', command: cmd('npm', 'install'), tags: ['npm', 'deploy'] },
-      { id: 'npm-build', name: 'npm run build', shell: 'powershell', command: cmd('npm', 'run build'), tags: ['npm', 'build'] },
-      { id: 'tsc-noemit', name: 'TypeScript Check', shell: 'powershell', command: cmd('npx', 'tsc --noEmit'), tags: ['typescript', 'build'] },
+      { id: 'git-branch', name: 'Current Branch + Last Commit', shell: 'powershell', command: `& ${cmd('git', 'rev-parse --abbrev-ref HEAD')} ; & ${cmd('git', 'log -1 --oneline')}`, tags: ['git'] },
+      { id: 'git-status', name: 'Git Status (short)', shell: 'powershell', command: '& ' + cmd('git', 'status --short --branch'), tags: ['git'] },
+      { id: 'git-fetch', name: 'Git Fetch Prune Origin', shell: 'powershell', command: '& ' + cmd('git', 'fetch --prune origin'), tags: ['git', 'deploy'] },
+      { id: 'git-pull-main', name: 'Git Pull main (ff-only)', shell: 'powershell', command: '& ' + cmd('git', 'pull --ff-only origin main'), tags: ['git', 'deploy'] },
+      { id: 'npm-install', name: 'npm install', shell: 'powershell', command: '& ' + cmd('npm', 'install --include=dev --no-save'), tags: ['npm', 'deploy'] },
+      { id: 'retention-report', name: 'Ticket retention report (read only)', shell: 'powershell', command: '& ' + cmd('npm', 'run retention:report'), tags: ['database'] },
+      { id: 'npm-build', name: 'npm run build', shell: 'powershell', command: '& ' + cmd('npm', 'run test:security') + '; if ($LASTEXITCODE) { exit $LASTEXITCODE }; & ' + cmd('npm', 'run publish:site'), tags: ['npm', 'build'] },
+      { id: 'tsc-noemit', name: 'TypeScript Check', shell: 'powershell', command: '& ' + cmd('npx', 'tsc --noEmit'), tags: ['typescript', 'build'] },
       { id: 'deploy-runonce', name: 'Run auto-deploy.ps1 -RunOnce', shell: 'powershell', command: "Set-Location '" + ROOT + "'; & '.\\auto-deploy.ps1' -RunOnce", tags: ['deploy'] },
     ]
   },
@@ -1072,10 +1073,8 @@ async function handleGitFetch(req, res) {
 async function handleGitPull(req, res) {
   if (!checkAuthRateLimit(req, 'deploy')) return json(res, 429, { error: 'Rate limit exceeded.' });
   auditLog('GIT_PULL', {}, req);
-  // Reset local changes (e.g. dist/index.html) before pulling, same as auto-deploy.ps1
-  const reset = await shell(cmd('git', 'reset --hard') + ' 2>&1', 30000);
   const pull = await shell(cmd('git', 'pull --ff-only origin main') + ' 2>&1', 90000);
-  const output = [reset.out, reset.err, pull.out, pull.err].filter(Boolean).join('\n');
+  const output = [pull.out, pull.err].filter(Boolean).join('\n');
   json(res, 200, { ok: pull.ok, output });
 }
 
@@ -1083,7 +1082,7 @@ async function handleGitPull(req, res) {
 async function handleDeployBuild(req, res) {
   if (!checkAuthRateLimit(req, 'deploy')) return json(res, 429, { error: 'Rate limit exceeded.' });
   auditLog('DEPLOY_BUILD', {}, req);
-  const result = await shell(cmd('npm', 'run build') + ' 2>&1', 180000);
+  const result = await shell(cmd('npm', 'run test:security') + ' && ' + cmd('npm','run publish:site') + ' 2>&1', 180000);
   json(res, 200, { ok: result.ok, output: [result.out, result.err].filter(Boolean).join('\n') });
 }
 
@@ -1099,7 +1098,7 @@ async function handleDeployTypecheck(req, res) {
 async function handleDeployInstall(req, res) {
   if (!checkAuthRateLimit(req, 'deploy')) return json(res, 429, { error: 'Rate limit exceeded.' });
   auditLog('DEPLOY_INSTALL', {}, req);
-  const result = await shell(cmd('npm', 'install') + ' 2>&1', 180000);
+  const result = await shell(cmd('npm', 'install --include=dev --no-save') + ' 2>&1', 180000);
   json(res, 200, { ok: result.ok, output: [result.out, result.err].filter(Boolean).join('\n') });
 }
 
@@ -1109,7 +1108,7 @@ async function handleDeployRun(req, res) {
   auditLog('DEPLOY_RUN', {}, req);
   const script = path.join(ROOT, 'auto-deploy.ps1');
   if (!fs.existsSync(script)) return json(res, 404, { error: 'auto-deploy.ps1 not found' });
-  const result = await ps(`Set-Location '${ROOT}'; & '${script}' -RunOnce`, 300000);
+  const result = await ps(`Set-Location '${ROOT}'; & '${script}' -RunOnce; exit $LASTEXITCODE`, 600000);
   json(res, 200, { ok: result.ok, output: [result.out, result.err].filter(Boolean).join('\n') });
 }
 
@@ -1274,18 +1273,18 @@ async function handleDbStatus(req, res) {
 async function handleDbBackup(req, res) {
   const script = path.join(ROOT, 'server-backup.ps1');
   if (!fs.existsSync(script)) return json(res, 404, { error: 'server-backup.ps1 not found' });
-  const result = await ps(`Set-Location '${ROOT}'; & '${script}'`, 120000);
+  const result = await ps(`Set-Location '${ROOT}'; & '${script}'`, 600000);
   json(res, 200, { ok: result.ok, output: [result.out, result.err].filter(Boolean).join('\n') });
 }
 
 async function handleDbBackups(req, res) {
-  const dirs = [BACKUPS_DIR, path.join(ROOT, 'backups'), path.join(ROOT, 'data', 'backups')];
+  const dirs = [BACKUPS_DIR, path.join(BACKUPS_DIR, 'database'), path.join(BACKUPS_DIR, 'files'), path.join(ROOT, 'backups'), path.join(ROOT, 'data', 'backups')];
   const backups = [];
   for (const dir of dirs) {
     if (!fs.existsSync(dir)) continue;
     try {
       for (const f of fs.readdirSync(dir)) {
-        if (!/\.(dump|sql|gz|bak)$/.test(f)) continue;
+        if (!/\.(dump|sql|gz|bak|zip|manifest)$/.test(f)) continue;
         const fp = path.join(dir, f);
         try {
           const stat = fs.statSync(fp);
