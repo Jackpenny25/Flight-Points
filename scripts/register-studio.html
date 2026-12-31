@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flight Points · Register Lab</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#16344d;background:#f0f6fb;font:15px/1.5 system-ui,sans-serif}
+header{background:#102e46;color:white;border-bottom:3px solid #39bebb;padding:17px 5%;font-size:20px;font-weight:650}header span{float:right;color:#bce5ef;font-size:14px;padding-top:5px}
+main{width:min(1180px,96%);margin:18px auto;display:grid;grid-template-columns:310px minmax(0,1fr);gap:18px}
+section,aside{background:white;border:1px solid #d6e3ec;border-radius:14px;padding:18px;min-width:0}
+aside{align-self:start;position:sticky;top:10px}h2,h3,p{margin:0 0 10px}h2{font-size:20px}h3{font-size:16px}
+small,p{color:#425f78}button,select{font:inherit;border:1px solid #bdcfde;background:white;border-radius:8px;color:#153a58;padding:9px;cursor:pointer;max-width:100%}button:disabled,select:disabled{opacity:.5;cursor:default}
+.primary{background:#145982;color:white;border-color:#145982}.wide{width:100%;margin-bottom:10px}
+progress{width:100%;accent-color:#077d78}hr{border:none;border-top:1px solid #d9e5ee;margin:15px 0}
+#state,#best{background:#eef6fa;padding:10px;border-radius:9px;margin:9px 0;overflow-wrap:anywhere}
+#rows h3{padding:10px 12px;background:#e6f2fd;color:#143d62;border-radius:8px;font-size:16px;margin:16px 0 4px}
+#notice{color:#984505;font-weight:600}#paper{max-height:80vh;display:block;margin:auto;max-width:100%}
+.row{display:grid;grid-template-columns:26px minmax(0,1fr) 205px;gap:10px;align-items:center;padding:7px 0;border-bottom:1px solid #dde7f0}
+.row canvas{width:100%;display:block}.row div{display:flex;gap:4px}.row button{flex:1;padding:7px 5px}
+.tick[aria-pressed=true]{color:white;background:#067869}.blank[aria-pressed=true]{background:#daeafa;border-color:#8bb1d3}.skip[aria-pressed=true]{background:#fff1d2;color:#8c5300;border-color:#dfb46d}
+#bar{position:sticky;bottom:0;background:white;display:flex;gap:12px;align-items:center;justify-content:space-between;padding:15px 0}
+summary{cursor:pointer;color:#115788;margin:10px 0}code{overflow-wrap:anywhere;font-size:12px}#stop{color:#aa3a31}
+#curve{border-bottom:1px solid #d6e3ec;padding-bottom:16px;margin-bottom:20px;font-variant-numeric:tabular-nums}
+#curveHead,#legend{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+#curveHead h2{margin:0}#phase{font-size:13px;border-radius:20px;padding:4px 11px;background:#eaf2fa;color:#24537a}
+#phase.live{background:#d6f5ee;color:#006554}
+#legend{justify-content:flex-start;gap:18px;margin:12px 0 4px;font-size:14px}
+#legend span:before{content:'';display:inline-block;width:19px;border-top:3px solid #2266cc;vertical-align:middle;margin-right:6px}
+#legend span+span:before{border-top:3px dashed #00806f}
+#chart{display:block;width:100%;height:230px;touch-action:pan-y;cursor:crosshair}
+#chart:focus-visible{outline:2px solid #2266cc;border-radius:6px}
+#point{display:block;color:#193e59;font-size:14px;padding:7px 10px;background:#eff6fc;border-radius:7px;margin:6px 0}
+#curve small{display:block;margin-top:8px}#chartNote{margin:12px 0 0}
+@media(max-width:850px){main{grid-template-columns:1fr}aside{position:static}.row{grid-template-columns:24px minmax(0,1fr)}.row div{grid-column:2;width:100%}header span{display:none}}
+</style>
+<header>Flight Points　 /　 Register Lab <span>Local training · No live attendance changes</span></header>
+<main><aside>
+<h2>1　Check the photos</h2>
+<p id="progress"></p><progress id="done"></progress>
+<select id="photo" class="wide" aria-label="Select register"></select>
+<button id="next" class="wide">Next unchecked photo</button>
+<button id="validation" class="wide">Find a validation photo</button>
+<hr><h2>2　Train the model</h2>
+<p>Start with two training photos and one validation photo. Both groups need ticks and blanks. More variety helps.</p>
+<label>Maximum run time<select class="wide" id="duration">
+<option value="1">1 minute test</option><option value="10" selected>10 minutes</option><option value="60">1 hour</option><option value="240">4 hours</option><option value="480">8 hours</option><option value="720">12 hours</option></select></label>
+<button id="start" class="primary wide" disabled>Start training</button>
+<button id="stop" class="wide" disabled>Stop and keep best</button>
+<div id="state" role="status">Ready</div><div id="best"></div>
+<details><summary>How training works</summary>
+<p>A small neural network studies the tick area of each row. It learns from training photos and measures results on separate validation photos. Skipped rows never enter the model.</p>
+<p>Each round starts with new weights. A pass through all training rows is one epoch. The best validation score is saved automatically. Extra ticks are penalised more than misses.</p>
+<p>The run stops at the time limit, a perfect validation score or 30 rounds without improvement. Another run tries new weights and keeps the previous best for the same labels.</p>
+<p>Keep the terminal open and the PC awake. Closing this tab does not stop training.</p>
+<code id="folder"></code></details>
+<button id="quit" class="wide">Close local trainer</button>
+</aside>
+<section>
+<div id="curve">
+<div id="curveHead"><h2>Validation score</h2><span id="phase">Waiting</span></div>
+<div id="plot" hidden>
+<div id="legend"><span>Current <strong id="latest"></strong></span><span>Best so far <strong id="peak"></strong></span></div>
+<svg id="chart" role="img" aria-label="Validation F0.5 by epoch. Use the arrow keys to inspect scores." tabindex="0"></svg>
+<output id="point" aria-live="off"></output>
+<small>Each round starts with fresh weights, so the blue line can dip. The green line includes the best saved score for these labels.</small>
+</div>
+<p id="chartNote"></p>
+</div>
+<h2 id="title">Review the paper rows</h2>
+<p>Compare every strip with the original. The starting guesses may be wrong. Choose Tick for a real tick, Blank for no tick and Skip for a crossed out name, bad crop or uncertain mark.</p>
+<details id="original"><summary>Show original photo</summary><img id="paper" alt="Original register"></details>
+<p id="notice" role="status"></p><div id="rows"></div>
+<div id="bar"><span id="counts"></span><button class="primary" id="save" disabled>Confirm and save photo</button></div>
+</section></main>
+<script>
+const $=id=>document.getElementById(id);
+let info,current,dirty=false,loading=false,index=0;
+const percent=n=>(100*n).toFixed(2)+'%';
+let selectedEpoch=null,scaleX;
+function drawCurve(){
+  const series=info?.history;
+  if(!series?.length||$('plot').hidden)return;
+  const chart=$('chart'),w=chart.clientWidth||620,h=230,L=43,R=w-14,B=h-37,T=12;
+  const last=series.at(-1),max=Math.max(20,last.epoch);
+  const x=e=>L+e/max*(R-L),y=s=>B-s*(B-T);
+  scaleX=px=>(px-L)*max/(R-L);
+  chart.setAttribute('viewBox','0 0 '+w+' '+h);
+  const svg=[];
+  for(let n=0;n<=100;n+=25){
+    const py=y(n/100);
+    svg.push('<path stroke="#dbe6f0" d="M'+L+' '+py+'H'+R+'"/>',
+      '<text x="'+(L-6)+'" y="'+(py+4)+'" text-anchor="end">'+n+'%</text>');
+  }
+  const ticks=w<440?3:6;
+  for(let i=0;i<=ticks;i++){
+    const e=Math.round(i*max/ticks);
+    svg.push('<text x="'+x(e)+'" y="'+(B+17)+'" text-anchor="'+(i===ticks?'end':'middle')+'">'+e+'</text>');
+  }
+  svg.push('<text x="'+((L+R)/2)+'" y="228" text-anchor="middle">Epoch</text>');
+  const line=series.map(p=>x(p.epoch)+','+y(p.score)).join(' ');
+  const best=series.map((p,i)=>(i?'H'+x(p.epoch)+'V':'M'+x(p.epoch)+' ')+y(p.best)).join('');
+  svg.push('<polyline fill="none" stroke="#2266cc" stroke-width="2" points="'+line+'"/>',
+    '<path fill="none" stroke="#00806f" stroke-width="2.5" stroke-dasharray="7 4" d="'+best+'"/>');
+  const p=selectedEpoch===null?last:series.reduce((a,b)=>Math.abs(a.epoch-selectedEpoch)<=Math.abs(b.epoch-selectedEpoch)?a:b);
+  const px=x(p.epoch);
+  svg.push('<path stroke="#829db5" stroke-dasharray="2 3" d="M'+px+' '+T+'V'+B+'"/>');
+  for(const [score,color] of [[p.best,'#00806f'],[p.score,'#2266cc']]){
+    svg.push('<circle cx="'+px+'" cy="'+y(score)+'" r="4" fill="'+color+'" stroke="white"/>');
+  }
+  chart.innerHTML='<g font-size="12" fill="#46627b">'+svg.join('')+'</g>';
+  $('point').textContent='Epoch '+p.epoch+' · Round '+p.round+' · Score '+percent(p.score)+' · Best '+percent(p.best);
+  $('latest').textContent=percent(last.score);
+  $('peak').textContent=percent(last.best);
+}
+function inspect(event){
+  if(!scaleX)return;
+  selectedEpoch=scaleX(event.clientX-$('chart').getBoundingClientRect().left);drawCurve();
+}
+$('chart').addEventListener('pointerdown',inspect);
+$('chart').addEventListener('pointermove',inspect);
+$('chart').addEventListener('pointerleave',()=>{selectedEpoch=null;drawCurve()});
+$('chart').onkeydown=e=>{
+  if(!['ArrowLeft','ArrowRight','Escape'].includes(e.key))return;
+  e.preventDefault();
+  const arr=info.history;
+  const i=selectedEpoch===null?arr.length-1:arr.findIndex(p=>p.epoch>=selectedEpoch);
+  selectedEpoch=e.key==='Escape'?null:arr[Math.max(0,Math.min(arr.length-1,i+(e.key==='ArrowLeft'?-1:1)))].epoch;
+  drawCurve();
+};
+new ResizeObserver(drawCurve).observe($('chart'));
+function showCurve(s){
+  const ready=s.history.length>0&&(!s.running||s.epoch>=4);
+  $('plot').hidden=!ready;
+  $('phase').classList.toggle('live',s.running);
+  $('phase').textContent=s.running?'Live':ready?'Last run':'Ready';
+  $('chartNote').textContent=s.chartWarning||(ready?'':s.running?'Waiting for the first four epochs…':
+    (s.best?'Saved best '+percent(s.best.score)+' at epoch '+s.bestEpoch+'. Earlier scores weren’t recorded. ':'')+
+    'Start training to see your score every four epochs.');
+  $('chartNote').hidden=!$('chartNote').textContent;
+  if(ready)drawCurve();else selectedEpoch=null;
+}
+async function api(action,params={}){
+  const res=await fetch(location.pathname,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,...params})});
+  const data=await res.json();if(data.error)throw Error(data.error);return data;
+}
+function buttons(){
+  const blocked=loading||info.running;
+  for(const id of ['photo','next','validation','duration'])$(id).disabled=blocked;
+  $('save').disabled=blocked||!current;
+  $('stop').disabled=!info.running;
+  $('quit').disabled=blocked;
+  $('start').disabled=blocked||dirty||info.photos.some(p=>p.review)||info.photos.filter(p=>p.checked&&p.split==='train').length<2||!info.photos.some(p=>p.checked&&p.split==='validation');
+  document.querySelectorAll('.row button').forEach(b=>b.disabled=blocked);
+}
+function display(s){
+  info=s;
+  showCurve(s);
+  const training=s.photos.filter(p=>p.checked&&p.split==='train').length,validation=s.photos.filter(p=>p.checked&&p.split==='validation').length;
+  $('progress').textContent=training+' training and '+validation+' validation checked out of '+s.photos.length+(s.photos.some(p=>p.review)?'. Review and save photos '+s.photos.flatMap((p,i)=>p.review?[i+1]:[]).join(', ')+' before training.':'');
+  $('done').max=s.photos.length;$('done').value=training+validation;
+  $('photo').replaceChildren(...s.photos.map((p,i)=>new Option((p.checked?'✓ ':'')+(i+1)+' · '+(p.split==='train'?'Training':'Validation')+' · '+p.file,i)));
+  $('photo').value=index;
+  $('state').textContent=s.message+(s.epoch?' Round '+s.round+' · '+s.epoch+' epochs':'')+(s.running&&s.end?' · '+Math.max(0,Math.ceil((s.end-Date.now())/60000))+' minutes left at most':'');
+  $('folder').textContent='Saved locally in '+s.home;
+  $('best').textContent=s.best?'Best validation F0.5 score '+(s.best.score*100).toFixed(1)+'% · '+s.best.hits+' ticks found · '+s.best.extra+' extra · '+s.best.missed+' missed':'No saved model for these labels yet.';
+  buttons();
+}
+function totals(){
+  $('counts').textContent=['tick','blank','skip'].map(v=>current.labels.filter(x=>x===v).length+' '+v).join(' · ');
+}
+function warn(e){$('notice').textContent=e.message}
+async function openPhoto(i){
+  if(i<0){$('notice').textContent='No unchecked photos in this group.';return}
+  if(dirty&&!confirm('Discard unsaved label changes?')){$('photo').value=index;return}
+  index=i;loading=true;dirty=false;current=null;buttons();$('photo').value=i;
+  $('title').textContent='Photo '+(i+1)+' · '+(info.photos[i].split==='train'?'Training':'Validation');
+  $('notice').textContent='Reading the grid…';$('rows').replaceChildren();$('counts').textContent='';
+  $('paper').removeAttribute('src');$('original').open=false;
+  try{
+    const p=await api('preview',{index});
+    $('paper').src='data:image/jpeg;base64,'+p.original;
+    const img=new Image();img.src='data:image/png;base64,'+p.strips;await img.decode();
+    current=p;
+    p.labels.forEach((v,n)=>{
+      const section=p.sections?.find(s=>s.start===n);
+      if(section){
+        const title=document.createElement('h3');
+        title.textContent=section.name+' ('+section.count+' people)';
+        $('rows').append(title);
+      }
+      const row=document.createElement('div');row.className='row';
+      const number=document.createElement('span');number.textContent=n+1;
+      const strip=document.createElement('canvas');strip.width=320;strip.height=24;
+      strip.getContext('2d').drawImage(img,0,n*24,320,24,0,0,320,24);
+      const group=document.createElement('div');
+      for(const value of ['tick','blank','skip']){
+        const btn=document.createElement('button');btn.textContent=value[0].toUpperCase()+value.slice(1);btn.className=value;
+        btn.setAttribute('aria-label','Row '+(n+1)+' '+value);btn.setAttribute('aria-pressed',v===value);
+        btn.onclick=()=>{p.labels[n]=value;dirty=true;for(const b of group.children)b.setAttribute('aria-pressed',b===btn);totals();buttons();$('notice').textContent='Changes pending confirmation.'};
+        group.append(btn);
+      }
+      row.append(number,strip,group);$('rows').append(row);
+    });
+    totals();$('notice').textContent=p.changed?'Updated rows. Kept '+p.carried+' saved choices. Check the rows and save this photo.':info.photos[index].checked?'Previously checked.':'Check the suggestions before saving.';
+  }catch(e){warn(e)}finally{loading=false;buttons()}
+}
+$('photo').onchange=()=>openPhoto(Number($('photo').value));
+$('next').onclick=()=>openPhoto(info.photos.map((_,i)=>(i+1+index)%info.photos.length).find(i=>!info.photos[i].checked)??-1);
+$('validation').onclick=()=>openPhoto(info.photos.findIndex(p=>p.split==='validation'&&!p.checked));
+$('save').onclick=async()=>{
+  loading=true;buttons();
+  try{const state=await api('save',{index,grid:current.grid,labels:current.labels});dirty=false;display(state);$('notice').textContent='Saved. Choose another photo.'}
+  catch(e){warn(e)}finally{loading=false;buttons()}
+};
+async function poll(){
+  try{display(await api('status'));if(info.running)setTimeout(poll,1500)}catch(e){warn(e)}
+}
+$('start').onclick=async()=>{
+  $('start').disabled=true;
+  try{display(await api('start',{minutes:Number($('duration').value)}));$('curve').scrollIntoView({block:'nearest'});setTimeout(poll,1000)}catch(e){warn(e);buttons()}
+};
+$('stop').onclick=()=>api('stop').then(display).catch(warn);
+$('quit').onclick=async()=>{
+  if(dirty&&!confirm('Discard unsaved label changes?'))return;
+  try{
+    await api('quit');dirty=false;
+    document.querySelector('main').textContent='Trainer closed. Your saved work is on this PC. Use Start Register Lab to reopen.';
+  }catch(e){warn(e)}
+};
+window.onbeforeunload=e=>{if(dirty){e.preventDefault();e.returnValue=''}};
+api('status').then(s=>{display(s);if(s.running)poll();else openPhoto(Math.max(0,s.photos.findIndex(p=>!p.checked)))}).catch(warn);
+</script></html>

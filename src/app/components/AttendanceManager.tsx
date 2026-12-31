@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, lazy, Suspense } from 'react';
 import { useFlightSession } from './FlightSession';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
@@ -10,6 +10,8 @@ import { Badge } from './ui/badge';
 import { formatFlight } from './ui/utils';
 import { UserCheck, Trash2, ChevronDown, ChevronRight } from 'lucide-react';
 import { toast } from 'sonner';
+
+const RegisterReader = lazy(() => import('./RegisterReader'));
 
 interface AttendanceRecord {
   id: string;
@@ -44,6 +46,7 @@ export function AttendanceManager({ userRole, canDeleteBulk = false, canViewRece
   const [selectAll, setSelectAll] = useState(false);
   const [bulkSubmitting, setBulkSubmitting] = useState(false);
   const [flightFilter, setFlightFilter] = useState<string>('all');
+  const [scanning, setScanning] = useState(false);
   const [bulkErrors, setBulkErrors] = useState<Array<{ cadetName: string; reason?: string }>>([]);
   const [failedBatch, setFailedBatch] = useState<Parameters<typeof api.createBulkAttendance>[0] | null>(null);
   const [collapsedFlights, setCollapsedFlights] = useState<Set<string>>(new Set());
@@ -318,7 +321,7 @@ export function AttendanceManager({ userRole, canDeleteBulk = false, canViewRece
 
               <div className="min-w-0 space-y-2">
                 <Label htmlFor="bulk-flight">Flight</Label>
-                <Select value={flightFilter} onValueChange={v => { setFlightFilter(v); setSelectedIds(new Set()); setSelectAll(false); }}>
+                  <Select value={flightFilter} onValueChange={v => { setScanning(false); setFlightFilter(v); setSelectedIds(new Set()); setSelectAll(false); }}>
                   <SelectTrigger id="bulk-flight">
                     <SelectValue />
                   </SelectTrigger>
@@ -329,6 +332,23 @@ export function AttendanceManager({ userRole, canDeleteBulk = false, canViewRece
                 </Select>
               </div>
 
+              {import.meta.env.DEV && flightFilter !== 'all' && visibleCadets.length > 0 && !bulkSubmitting && (
+                <div className="col-span-full min-w-0">
+                  {scanning ? <Suspense fallback={<p>Opening scanner…</p>}>
+                    <RegisterReader key={flightFilter + ':' + selectedDate} cadets={flightGroups[flightFilter]}
+                      cancel={() => setScanning(false)}
+                      apply={ids => {
+                        setAttendanceStatuses(prev => {
+                          const next = { ...prev };
+                          for (const id of ids) if (visibleCadets.some(c => c.id === id)) next[id] = 'present';
+                          return next;
+                        });
+                        setScanning(false);
+                        toast.success('Draft updated. Check unchecked cadets before saving.');
+                      }} />
+                  </Suspense> : <Button type="button" variant="outline" onClick={() => setScanning(true)}>Scan register</Button>}
+                </div>
+              )}
               <div className="flex flex-wrap items-center justify-end gap-2 col-span-full">
                 <div className="mr-auto text-sm text-gray-600">{selectedCount} selected</div>
                 <div className="flex items-center gap-2">
@@ -410,7 +430,7 @@ export function AttendanceManager({ userRole, canDeleteBulk = false, canViewRece
                 <div aria-live="polite" className="text-sm font-semibold tabular-nums sm:text-base">{presentCount} of {visibleCadets.length} present</div>
               </div>
               <Button className="h-11 shrink-0 px-3"
-                onClick={saveAttendanceBulk} disabled={bulkSubmitting || !selectedDate || !visibleCadets.length}>
+                onClick={saveAttendanceBulk} disabled={scanning || bulkSubmitting || !selectedDate || !visibleCadets.length}>
                 {bulkSubmitting ? 'Saving…' : 'Save register'}
               </Button>
             </div>

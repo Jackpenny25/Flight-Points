@@ -1,0 +1,28 @@
+.reader{background:white;border:1px solid #c9dce9;border-radius:14px;padding:16px;color:#143652;font:15px/1.5 system-ui,sans-serif;max-width:680px;margin:12px auto;min-width:0}
+.reader *{box-sizing:border-box}
+.reader p{margin:10px 0 14px}
+.reader [role=alert]{color:#a12727}
+.reader .rrBar{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+.reader strong{font-size:17px}
+.reader button,.reader select,.reader input{font:inherit}
+.reader button,.reader select,.reader input[type=number]{background:#edf5fa;color:#113e63;border:1px solid #bed3e3;border-radius:8px;padding:8px 11px;cursor:pointer}
+.reader input[type=number]{width:75px}
+.reader button:disabled{opacity:.5;cursor:default}
+.reader .rrMain,.reader .rrPrompt{background:#154c74;color:white}
+.reader .rrPrompt{padding:10px;border-radius:8px 8px 0 0;text-align:center;font-weight:600;position:sticky;top:0;z-index:1}
+.reader .rrUpload{display:grid;gap:14px;place-items:center;padding:32px 10px;background:#eff8ff;border:2px dashed #8caec9;border-radius:12px;font-weight:600}
+.reader input[type=file]{max-width:100%;font-size:14px}
+.reader .rrPick{display:block;position:relative;cursor:pointer;width:100%;border:1px solid #aac5da;border-radius:10px;padding:13px 10px;text-align:center;overflow:hidden}
+.reader .rrPick input{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer}
+.reader .rrPick:focus-within{outline:3px solid #189eed}
+.reader summary{color:#154c74;font-weight:600;cursor:pointer;padding:12px 0}
+.reader .rrUpload span{text-align:center;font-weight:400}
+.reader .rrPhoto{display:block;width:100%;height:auto;cursor:crosshair;margin:0 auto 12px}
+.reader ol{list-style:none;padding:0;display:grid;gap:12px;margin:14px 0}
+.reader li{padding:12px;background:#f8fbff;border:1px solid #d5e4ef;border-radius:10px}
+.reader li canvas{display:block;width:100%;margin:8px 0;border-radius:3px}
+.reader li b{font-size:14px;color:#496885}
+.reader li .rrYes{color:#006c5d}
+.reader li .rrCheck{color:#924410}
+.reader select{width:100%;background:white}
+.reader .rrFooter{position:sticky;bottom:0;background:#fff;padding:12px 0;border-top:1px solid #bfd4e4}
